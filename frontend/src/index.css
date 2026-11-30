@@ -587,6 +587,20 @@ input[type='range']::-moz-range-thumb {
   background-color: var(--color-cream);
 }
 
+/* The one page column: letterhead, feed, paper, library and settings share it, so nothing
+   shifts between pages. It grows with the window between a 720px and a 1040px text width. */
+.page-column {
+  width: 100%;
+  max-width: clamp(48rem, 66vw, 68rem);
+  margin-inline: auto;
+  padding-inline: 1.5rem;
+}
+
+/* The floating dock sits over the bottom of the window; the footer clears it. */
+body:has([data-dock]) footer {
+  padding-bottom: 5rem;
+}
+
 /* The owl mark is drawn in near-black, so it sits on a light disc that reads on both themes. */
 .logo-disc {
   border-radius: 9999px;

@@ -1,6 +1,6 @@
 // The only chat surface: a thread scoped to one paper (useChat + ?session= selection).
 import { useEffect } from 'react'
-import { MessageSquare, Plus } from 'lucide-react'
+import { MessageSquare, Plus, X } from 'lucide-react'
 import Button from '@/components/ui/Button'
 import Spinner from '@/components/ui/Spinner'
 import { selectClass } from '@/lib/formClasses'
@@ -17,18 +17,20 @@ interface ScopedChatPanelProps {
   paperTitle: string
   sessionId: string | null
   onSessionChange: (sessionId: string | null) => void
+  onClose: () => void
 }
 
 /**
  * Chat narrowed to one paper. Reuses the streaming + citation UI; the backend hides the
  * corpus-level tools and keeps retrieval inside the paper. One chat surface is mounted at
- * a time, so the stream is aborted on unmount.
+ * a time, so the stream is aborted on unmount. It fills the frame the page gives it.
  */
 export default function ScopedChatPanel({
   arxivId,
   paperTitle,
   sessionId,
   onSessionChange,
+  onClose,
 }: ScopedChatPanelProps) {
   const { messages, isLoadingHistory, sendMessage, cancelStream, retryMessage, clearMessages } =
     useChat(sessionId, { arxivId, onSessionCreated: onSessionChange })
@@ -46,7 +48,7 @@ export default function ScopedChatPanel({
   return (
     <section
       aria-label="Ask about this paper"
-      className="flex h-[32rem] flex-col rounded-xl border border-stone-200 bg-white lg:sticky lg:top-6 lg:h-[calc(100vh-3rem)]"
+      className="flex h-full flex-col rounded-t-2xl border border-stone-200 bg-white shadow-lg xl:rounded-xl"
     >
       <header className="flex items-center gap-2 border-b border-stone-100 px-4 py-3">
         <MessageSquare className="h-4 w-4 text-stone-400" strokeWidth={1.5} />
@@ -78,6 +80,9 @@ export default function ScopedChatPanel({
             New
           </Button>
         )}
+        <Button variant="icon" size="sm" aria-label="Close chat" onClick={onClose}>
+          <X className="h-4 w-4" strokeWidth={1.5} />
+        </Button>
       </header>
 
       {isLoadingHistory ? (

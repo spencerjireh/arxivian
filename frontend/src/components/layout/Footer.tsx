@@ -9,7 +9,7 @@ const Footer = () => {
 
   return (
     <footer className="border-t border-stone-200">
-      <div className="mx-auto max-w-3xl px-6 py-8">
+      <div className="page-column py-8">
         <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-sm text-stone-500">
           <p>2026 Arxivian. Built for people who implement papers.</p>
           <span className="text-stone-300" aria-hidden="true">

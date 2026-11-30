@@ -188,6 +188,7 @@ describe('FeedPage', () => {
     try {
       mockUseFeedWeek.mockReturnValue(week([makeFeedItem(), second]))
       renderPage()
+      fireEvent.click(screen.getByRole('button', { name: 'Search' }))
       fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'sparse' } })
       expect(titles()).toEqual(['Sparse Mixtures'])
       expect(screen.getByTestId('search').textContent).toBe('')
@@ -206,7 +207,8 @@ describe('FeedPage', () => {
     expect(screen.getByText('No papers match')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Show the whole week' }))
     expect(screen.getByTestId('search').textContent).toBe('')
-    expect(screen.getByRole('searchbox')).toHaveValue('')
+    // The search field closes once the query is gone.
+    expect(screen.queryByRole('searchbox')).not.toBeInTheDocument()
     expect(titles()).toHaveLength(2)
   })
 

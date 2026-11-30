@@ -1,4 +1,4 @@
-import { screen, fireEvent } from '@testing-library/react'
+import { screen, fireEvent, within } from '@testing-library/react'
 import { Route, Routes } from 'react-router-dom'
 import PaperDetailPage from '@/app/routes/PaperDetailPage'
 import { ApiError } from '@/lib/api-client'
@@ -53,6 +53,7 @@ beforeEach(() => {
   mockSession.isSignedIn = true
   resetLifecycle()
   restartPolling.mockClear()
+  localStorage.clear()
 })
 
 describe('PaperDetailPage', () => {
@@ -99,6 +100,9 @@ describe('PaperDetailPage', () => {
     expect(screen.getByRole('link', { name: 'Save' })).toHaveAttribute('href', '/sign-in')
     expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument()
     expect(screen.queryByTestId('scoped-chat')).not.toBeInTheDocument()
+    // The prompt sits in the chat panel, which the dock opens.
+    expect(screen.queryByRole('link', { name: 'Sign in to chat' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Ask about this paper' }))
     expect(screen.getByRole('link', { name: 'Sign in to chat' })).toHaveAttribute(
       'href',
       '/sign-in'
@@ -147,5 +151,37 @@ describe('PaperDetailPage', () => {
     )
     renderPage('/papers/2401.00001?session=abc')
     expect(screen.getByTestId('scoped-chat')).toHaveTextContent('2401.00001:abc')
+    // A link to a thread opens the panel.
+    expect(screen.getByTestId('scoped-chat')).toBeVisible()
+  })
+
+  it('keeps the chat closed until the dock opens it, and remembers the choice', () => {
+    mockUsePaperScore.mockReturnValue(
+      scoreState({ data: { status: 'ready', detail: makePaperScoreDetail() } })
+    )
+    const { unmount } = renderPage()
+    const ask = screen.getByRole('button', { name: 'Ask about this paper' })
+    expect(ask).toHaveAttribute('aria-expanded', 'false')
+    // Mounted while closed, so a running answer survives closing the panel.
+    expect(screen.getByTestId('scoped-chat')).not.toBeVisible()
+    fireEvent.click(ask)
+    expect(ask).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByTestId('scoped-chat')).toBeVisible()
+    unmount()
+
+    renderPage('/papers/2401.00002')
+    expect(screen.getByTestId('scoped-chat')).toBeVisible()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.getByTestId('scoped-chat')).not.toBeVisible()
+    expect(localStorage.getItem('arxivian-chat-open')).toBe('0')
+  })
+
+  it('offers the dock without the chat button while the paper is not ready', () => {
+    mockUsePaperScore.mockReturnValue(scoreState({ data: pending }))
+    renderPage()
+    const dock = screen.getByRole('navigation', { name: 'Dock' })
+    expect(within(dock).getByRole('link', { name: 'Feed' })).toHaveAttribute('href', '/')
+    expect(within(dock).getByRole('link', { name: 'Library' })).not.toHaveAttribute('aria-current')
+    expect(screen.queryByRole('button', { name: 'Ask about this paper' })).not.toBeInTheDocument()
   })
 })

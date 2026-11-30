@@ -5,6 +5,7 @@ import { renderWithProviders } from '../../../helpers/renderWithProviders'
 import { lifecycle, resetLifecycle, usePaperLifecycle } from '../../../mocks/lifecycle'
 import type { FeedItem, PaperLifecycleState } from '@/types/api'
 
+vi.mock('@/lib/auth', () => import('../../../mocks/auth'))
 vi.mock('framer-motion', () => import('../../../mocks/framer-motion'))
 
 const mockUseLibrary = vi.fn()

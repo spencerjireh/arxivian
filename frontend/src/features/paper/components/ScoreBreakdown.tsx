@@ -17,7 +17,7 @@ export default function ScoreBreakdown({ detail }: ScoreBreakdownProps) {
     <section className="space-y-4" aria-label="Score breakdown">
       <ScoreSummary detail={detail} />
       <AttributeChips attributes={detail.attributes} />
-      <div className="space-y-3">
+      <div className="grid items-start gap-3 2xl:grid-cols-2">
         {detail.dimensions.map((dimension) => (
           <DimensionRow key={dimension.dimension} dimension={dimension} />
         ))}

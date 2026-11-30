@@ -10,7 +10,7 @@ interface PaperPreviewProps {
 
 export default function PaperPreview({ paper }: PaperPreviewProps) {
   return (
-    <div className="mx-auto max-w-3xl space-y-6 px-6 py-8">
+    <div className="page-column space-y-6 py-8">
       <header className="space-y-3">
         <h1 className="font-display text-3xl leading-tight font-semibold text-stone-900">
           {paper.title}

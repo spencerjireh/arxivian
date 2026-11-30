@@ -1,8 +1,10 @@
-// /papers/:arxivId route (public): header, score breakdown, the scoped chat panel when signed
-// in; polls the 202 only for a signed-in reader, shows the metadata preview otherwise.
-import { useCallback } from 'react'
+// /papers/:arxivId route (public): header and score breakdown in the page column; the chat
+// (or its sign-in prompt) is a panel opened from the dock. Polls the 202 only for a
+// signed-in reader, shows the metadata preview otherwise.
+import { useCallback, useEffect, useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
-import { AlertCircle } from 'lucide-react'
+import { AlertCircle, MessageSquare } from 'lucide-react'
+import Dock from '@/components/layout/Dock'
 import ErrorBoundary from '@/components/ui/ErrorBoundary'
 import Spinner from '@/components/ui/Spinner'
 import StatusBlock from '@/components/ui/StatusBlock'
@@ -16,6 +18,17 @@ import ScopedChatPanel from '@/features/paper/components/ScopedChatPanel'
 import ScoreBreakdown from '@/features/paper/components/ScoreBreakdown'
 import { useSession } from '@/lib/auth'
 import { getUserMessage } from '@/lib/errors'
+import { dockItemClass } from '@/lib/formClasses'
+
+const CHAT_OPEN_KEY = 'arxivian-chat-open'
+
+function storedChatOpen(): boolean {
+  try {
+    return localStorage.getItem(CHAT_OPEN_KEY) === '1'
+  } catch {
+    return false
+  }
+}
 
 function SectionFallback({ title }: { title: string }) {
   return <StatusBlock icon={AlertCircle} tone="error" title={title} />
@@ -46,6 +59,27 @@ export default function PaperDetailPage() {
 
   const detail = data?.status === 'ready' ? data.detail : null
 
+  // Closed by default; the last choice carries to the next paper, and a link to a thread
+  // (?session=) opens it.
+  const [chatOpen, setChatOpen] = useState(() => chatSessionId !== null || storedChatOpen())
+  const showChat = useCallback((open: boolean) => {
+    setChatOpen(open)
+    try {
+      localStorage.setItem(CHAT_OPEN_KEY, open ? '1' : '0')
+    } catch {
+      // Private mode or a blocked store: the choice lasts for this page only.
+    }
+  }, [])
+  useEffect(() => {
+    if (!chatOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') showChat(false)
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [chatOpen, showChat])
+  const closeChat = useCallback(() => showChat(false), [showChat])
+
   let body: React.ReactNode
   if (isLoading) {
     body = <Spinner />
@@ -59,8 +93,8 @@ export default function PaperDetailPage() {
     body = <PendingScoreState timedOut={pollTimedOut} onRetry={restartPolling} />
   } else {
     body = (
-      <div className="mx-auto grid max-w-7xl gap-6 px-6 py-8 lg:grid-cols-[minmax(0,1fr)_400px]">
-        <div className="min-w-0 space-y-6">
+      <>
+        <div className="page-column space-y-6 py-8">
           <PaperHeader paper={detail.paper} signedIn={signedIn} state={detail.state} />
           <ErrorBoundary
             resetKey={arxivId}
@@ -69,24 +103,51 @@ export default function PaperDetailPage() {
             <ScoreBreakdown detail={detail} />
           </ErrorBoundary>
         </div>
-        {signedIn ? (
-          <ErrorBoundary
-            resetKey={arxivId}
-            fallback={<SectionFallback title="The chat panel failed to render" />}
-          >
-            <ScopedChatPanel
-              arxivId={arxivId}
-              paperTitle={detail.paper.title}
-              sessionId={chatSessionId}
-              onSessionChange={setChatSession}
-            />
-          </ErrorBoundary>
-        ) : (
-          <ChatSignInPrompt />
-        )}
-      </div>
+        {/* Stays mounted while closed so a running answer is not cut off. A sheet on small
+            screens; from `xl` it overlays the right edge and the column does not move. */}
+        <aside
+          hidden={!chatOpen}
+          className="fixed inset-x-0 bottom-0 z-50 h-[75dvh] xl:inset-x-auto xl:top-4 xl:right-4 xl:bottom-4 xl:h-auto xl:w-96"
+        >
+          {signedIn ? (
+            <ErrorBoundary
+              resetKey={arxivId}
+              fallback={<SectionFallback title="The chat panel failed to render" />}
+            >
+              <ScopedChatPanel
+                arxivId={arxivId}
+                paperTitle={detail.paper.title}
+                sessionId={chatSessionId}
+                onSessionChange={setChatSession}
+                onClose={closeChat}
+              />
+            </ErrorBoundary>
+          ) : (
+            <ChatSignInPrompt onClose={closeChat} />
+          )}
+        </aside>
+      </>
     )
   }
 
-  return <div className="w-full">{body}</div>
+  return (
+    <div className="w-full">
+      {body}
+      <Dock>
+        {detail && (
+          <button
+            type="button"
+            aria-expanded={chatOpen}
+            onClick={() => showChat(!chatOpen)}
+            className={dockItemClass(chatOpen ? 'accent-on' : 'accent')}
+          >
+            <MessageSquare className="h-4 w-4" strokeWidth={1.5} />
+            <span>
+              Ask <span className="sr-only sm:not-sr-only">about this paper</span>
+            </span>
+          </button>
+        )}
+      </Dock>
+    </div>
+  )
 }
