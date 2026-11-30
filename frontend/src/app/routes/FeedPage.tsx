@@ -152,25 +152,10 @@ export default function FeedPage() {
   }, [previousWeek, search])
 
   return (
-    <div className="mx-auto w-full max-w-3xl px-6 pt-10 pb-16">
-      <header className="pb-4">
-        <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-          <h1 className="font-display text-4xl font-semibold tracking-tight text-stone-900">
-            {data?.week_start ? `Week of ${formatWeek(data.week_start)}` : 'Weekly issue'}
-          </h1>
-          {data && (
-            <span className="font-mono text-sm text-stone-400">
-              {shown.length === loaded.length
-                ? weekCount
-                : `${shown.length} of ${paperCount(loaded.length)}`}
-            </span>
-          )}
-        </div>
-        <p className="mt-2 max-w-xl text-sm text-stone-500">
-          New arXiv papers scored for how implementable they are: how clearly the method is
-          specified, what it takes to run, and whether the data is public.
-        </p>
-      </header>
+    <div className="mx-auto w-full max-w-3xl px-6 pb-16">
+      <h1 className="sr-only">
+        {data?.week_start ? `Week of ${formatWeek(data.week_start)}` : 'Weekly issue'}
+      </h1>
 
       {data && currentWeek && (
         <FeedToolbar
@@ -190,7 +175,18 @@ export default function FeedPage() {
         />
       )}
 
-      <div className="pt-6">
+      {data && (
+        <p className="pt-4 text-sm text-stone-400">
+          <span>
+            {shown.length === loaded.length
+              ? weekCount
+              : `${shown.length} of ${paperCount(loaded.length)}`}
+          </span>
+          , scored for how implementable they are
+        </p>
+      )}
+
+      <div className="pt-4">
         <OnboardingPrompt />
       </div>
 

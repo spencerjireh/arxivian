@@ -1,4 +1,5 @@
-// Feed: the sticky bar under the top nav (sort tabs, search, week selector, Filters popover).
+// Feed: the bar under the letterhead that sticks to the top of the window once the
+// letterhead scrolls away (sort tabs, search, week selector, Filters popover).
 import clsx from 'clsx'
 import { SlidersHorizontal } from 'lucide-react'
 import Chip from '@/components/ui/Chip'
@@ -32,7 +33,7 @@ const SORTS: { value: FeedSort; label: string }[] = [
 ]
 
 /**
- * Sticks right under the 4rem top nav. One row from `sm` up (tabs, search, week, Filters);
+ * One row from `sm` up (tabs, search, week, Filters);
  * on phones the flex order puts Filters beside the tabs, then the week selector, then a
  * full-width search, and the Filters panel spans the bar (the inner row is its anchor).
  */
@@ -52,7 +53,7 @@ export default function FeedToolbar({
   filterCount,
 }: FeedToolbarProps) {
   return (
-    <div className="sticky top-16 z-40 -mx-6 border-b border-stone-200 bg-[#fafaf9]/95 px-6 py-2 backdrop-blur-sm">
+    <div className="sticky top-0 z-40 -mx-6 border-b border-stone-200 bg-[var(--color-cream)]/95 px-6 py-2 backdrop-blur-sm">
       <div className="relative flex flex-wrap items-center gap-2">
         <div role="group" aria-label="Sort" className="order-1 flex gap-1">
           {SORTS.map(({ value, label }) => {

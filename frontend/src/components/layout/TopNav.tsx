@@ -1,5 +1,6 @@
-// App shell: the one top nav for every visitor (Feed, About, Pricing; Library, Settings and
-// the account menu when signed in; Sign in otherwise).
+// App shell: the letterhead every page opens with, set in the feed column rather than a
+// full-width bar (Feed, About, Pricing; Library, Settings and the account menu when signed
+// in; Sign in otherwise). It scrolls away with the page.
 import { Link, useLocation } from 'react-router-dom'
 import clsx from 'clsx'
 import { useSession } from '@/lib/auth'
@@ -25,18 +26,18 @@ export default function TopNav() {
   const items = isSignedIn ? [...publicItems, ...accountItems] : publicItems
 
   return (
-    <header className="sticky top-0 z-50 border-b border-stone-200 bg-white/95 backdrop-blur-sm">
-      <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
+    <header className="mx-auto w-full max-w-3xl px-6">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-stone-300 pt-6 pb-4">
         <Link
           to="/"
-          className="font-display flex shrink-0 items-center gap-2 text-xl font-semibold tracking-tight text-stone-900"
+          className="font-display flex shrink-0 items-center gap-3 text-2xl leading-none font-semibold tracking-tight text-stone-900 sm:text-3xl"
         >
           <img
             src={logoIcon}
             alt=""
-            className="h-6 w-auto"
-            width={24}
-            height={24}
+            className="logo-disc h-6 w-6 sm:h-7 sm:w-7"
+            width={28}
+            height={28}
             aria-hidden="true"
           />
           Arxivian

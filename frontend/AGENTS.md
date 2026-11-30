@@ -54,8 +54,8 @@ optionality, the SSE event models come from the stream route's documented 200, a
 
 ## Behavior
 
-React 19 + TypeScript strict + Vite; Tailwind v4 (light-only warm stone theme, tokens in
-`src/index.css`); Clerk auth; React Router v7. The feed is public and lives at `/`
+React 19 + TypeScript strict + Vite; Tailwind v4 (warm stone theme, dark by default, tokens in
+`src/index.css`; see Theme below); Clerk auth; React Router v7. The feed is public and lives at `/`
 (`/feed` and `/chat/*` redirect there, keeping the query string); `/papers/:arxivId`,
 `/about` (the marketing page), `/pricing` and `/privacy` are public too; `/library` and
 `/settings` sit behind `ProtectedRoute`; `/onboarding`, `/sign-in`, `/sign-up` and
@@ -68,8 +68,9 @@ a request that carried a token (`api-client.ts` or `stream-chat.ts`) runs that h
 drop the `me` query, Clerk sign-out, `/sign-in`. Everything else reads auth through
 `lib/auth.ts::useSession()`, which masks `me` and `user` to null when signed out; only
 `features/auth` imports Clerk. `components/layout/Layout.tsx` is a document page (window scroll):
-`TopNav` (Feed, About, Pricing; Library, Settings and `UserMenu` when signed in;
-`SignInLink` otherwise), the page, `Footer`. There is no sidebar and no onboarding gate.
+`TopNav` (a letterhead set in the feed column, not a full-width bar, and not sticky: Feed,
+About, Pricing; Library, Settings and `UserMenu` when signed in; `SignInLink` otherwise), the
+page, `Footer` (privacy link and the theme switch). There is no sidebar and no onboarding gate.
 Sign-in returns to `location.state.from` (`lib/nav.ts::returnPathFrom`, same-origin paths
 only) through `OAuthButtons`' `redirectUrlComplete`; every sign-in prompt is
 `components/ui/SignInLink.tsx`.
@@ -81,9 +82,10 @@ everything else runs in the browser. The query key carries only the server param
 `q`, repeated `category`, `tier` laptop / consumer / datacenter as "runs on at most",
 `code=1`) is parsed, written and applied by the pure `features/feed/lib/feedView.ts`
 (`feedViewFromSearch`, `writeFeedView`, `applyView`), so a filter change never refetches.
-`FeedToolbar` is the sticky bar under the top nav: Ranked / Newest, the search box (filters
+`FeedToolbar` sits directly under the letterhead and sticks to the top of the window: Ranked / Newest, the search box (filters
 as you type; the URL write is debounced 150 ms, and a URL change from Back or a pasted link
-wins over the draft), `WeekSelector`, and a `Popover` holding `FeedFilters`. The header count
+wins over the draft), `WeekSelector`, and a `Popover` holding `FeedFilters`. The page `h1`
+("Week of ...") is screen-reader only; the count line under the toolbar
 reads "37 of 240 papers" when the view narrows the week and "top 500 of 576 papers" when
 the week beat the cap (`total` against `items.length`); the list is keyed by the view so a
 view change remounts it and only a dismissal animates out; a "Week of ..." link under the
@@ -135,6 +137,19 @@ query to refresh `chats_used_today`. One markdown renderer
 remark-math/KaTeX, arXiv links, Prism); the privacy page uses the same component map from
 `lib/markdown/`. `features/paper/api/get-paper-score.ts` polls the 202 every 5 s for up to
 3 min. Tiers on the client are `daily_chat_limit` / `chats_used_today` only.
+
+## Theme
+
+Dark is the default. `src/index.css` defines the colour tokens on `:root` and restores the
+original light palette under `:root[data-theme='light']`. The stone scale is semantic, not
+literal: `stone-900` is always the strongest foreground, `white` the raised surface and
+`cream` the page, so existing utilities (`bg-white`, `text-stone-900`, `text-white` on
+`bg-stone-900`) invert as a set and components carry no `dark:` variants. The Tailwind amber,
+red, green and emerald steps the components use are re-pointed the same way; a new palette
+step needs both values added there. Never hard-code a hex for a themed surface.
+`lib/theme.ts` reads and writes the choice (`localStorage` key `arxivian-theme`), the footer
+button switches it, and an inline script in `index.html` applies a stored light choice before
+first paint. The owl mark is near-black, so every `<img>` of it carries `.logo-disc`.
 
 ## Browser telemetry
 

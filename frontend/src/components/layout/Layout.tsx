@@ -10,7 +10,7 @@ const Layout = () => {
   const { pathname } = useLocation()
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#FAFAF9]">
+    <div className="flex min-h-screen flex-col bg-[var(--color-cream)]">
       <TopNav />
       <main className="flex flex-1 flex-col">
         <ErrorBoundary resetKey={pathname} fallback={(props) => <PageErrorFallback {...props} />}>

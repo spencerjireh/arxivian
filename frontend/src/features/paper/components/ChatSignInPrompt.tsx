@@ -6,7 +6,7 @@ export default function ChatSignInPrompt() {
   return (
     <section
       aria-label="Ask about this paper"
-      className="flex flex-col rounded-xl border border-stone-200 bg-white lg:sticky lg:top-20"
+      className="flex flex-col rounded-xl border border-stone-200 bg-white lg:sticky lg:top-6"
     >
       <header className="flex items-center gap-2 border-b border-stone-100 px-4 py-3">
         <MessageSquare className="h-4 w-4 text-stone-400" strokeWidth={1.5} />

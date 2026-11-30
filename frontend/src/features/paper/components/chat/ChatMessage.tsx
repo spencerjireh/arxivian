@@ -130,7 +130,7 @@ export default function ChatMessage({
                       : undefined
                   }
                 >
-                  <img src={logoIcon} alt="" className="h-4 w-4" aria-hidden="true" />
+                  <img src={logoIcon} alt="" className="logo-disc h-4 w-4" aria-hidden="true" />
                 </div>
               </div>
               <span className="text-sm font-medium text-stone-500">Arxivian</span>
