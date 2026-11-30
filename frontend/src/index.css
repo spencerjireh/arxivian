@@ -60,62 +60,43 @@
  */
 
 :root {
+  color-scheme: light;
+
   /* Typography */
   --font-display: 'Cormorant Garamond', Georgia, 'Times New Roman', serif;
   --font-body: 'DM Sans', system-ui, -apple-system, sans-serif;
   --font-mono: 'SF Mono', 'Monaco', 'Inconsolata', 'Fira Mono', monospace;
 
-  /* Colour tokens. Dark is the default theme; `:root[data-theme='light']` below restores the
-     original warm stone palette. The stone scale is semantic, not literal: 900 is always the
-     strongest foreground and white the raised surface, so the utilities built on it
-     (`bg-white`, `text-stone-900`, `text-white` on `bg-stone-900`) invert as a set. */
-  color-scheme: dark;
-  --color-white: #1a1614;
-  --color-cream: #151210;
-  --color-stone-50: #211c19;
-  --color-stone-100: #2c2724;
-  --color-stone-200: #3a3430;
-  --color-stone-300: #6f665e;
-  --color-stone-400: #a8a29e;
-  --color-stone-500: #b8b1ab;
-  --color-stone-600: #cfc9c3;
-  --color-stone-700: #e0dcd7;
-  --color-stone-800: #ece9e5;
-  --color-stone-900: #fafaf9;
+  /* Refined color palette - warm neutrals */
+  --color-white: #ffffff;
+  --color-cream: #fafaf9;
+  --color-stone-50: #f5f5f4;
+  --color-stone-100: #e7e5e4;
+  --color-stone-200: #d6d3d1;
+  --color-stone-300: #a8a29e;
+  --color-stone-400: #78716c;
+  --color-stone-500: #57534e;
+  --color-stone-600: #44403c;
+  --color-stone-700: #292524;
+  --color-stone-800: #1c1917;
+  --color-stone-900: #0c0a09;
 
-  /* Accent - terracotta, lifted for a dark ground */
-  --color-accent: #e8a04c;
-  --color-accent-soft: #2a1d0c;
-  --color-accent-muted: #f0b260;
+  /* Accent - refined terracotta */
+  --color-accent: #b45309;
+  --color-accent-soft: #fef3c7;
+  --color-accent-muted: #d97706;
   /* The streaming ring around the assistant avatar (chat/ChatMessage.tsx). */
   --color-accent-ring: #c2704a;
   --color-accent-ring-glow: rgba(194, 112, 74, 0.3);
   --color-accent-ring-soft: rgba(194, 112, 74, 0.15);
 
-  /* Status colors */
-  --color-success: #86d9a0;
-  --color-success-soft: #16301f;
-  --color-error: #f87171;
-  --color-error-soft: #3b1616;
-  --color-info: #7dc4ee;
-  --color-info-soft: #10293a;
-
-  /* The Tailwind palette steps the components use directly, re-pointed the same way. */
-  --color-amber-50: #2a1d0c;
-  --color-amber-100: #3a2810;
-  --color-amber-600: #e8a04c;
-  --color-amber-700: #f0b260;
-  --color-amber-800: #f5c583;
-  --color-red-600: #f87171;
-  --color-red-700: #fca5a5;
-  --color-red-800: #fecaca;
-  --color-emerald-700: #6ee7b7;
-  --color-green-600: #4ade80;
-  --color-green-700: #86efac;
-
-  /* Decoration that only reads on one ground */
-  --letterpress-shadow: none;
-  --grain-opacity: 0.06;
+  /* Status colors - muted and elegant */
+  --color-success: #15803d;
+  --color-success-soft: #dcfce7;
+  --color-error: #b91c1c;
+  --color-error-soft: #fee2e2;
+  --color-info: #0369a1;
+  --color-info-soft: #e0f2fe;
 
   /* Spacing scale */
   --space-xs: 0.25rem;
@@ -138,49 +119,82 @@
   --shadow-md: 0 4px 12px rgba(28, 25, 23, 0.08);
   --shadow-lg: 0 8px 24px rgba(28, 25, 23, 0.1);
 
+  /* Decoration that only reads on one ground */
+  --letterpress-shadow:
+    0px -1px 0px rgba(120, 113, 108, 0.25), 0px 1px 0px rgba(255, 255, 255, 0.45);
+  --grain-opacity: 0.14;
+
   /* Transitions */
   --transition-fast: 150ms ease;
   --transition-base: 200ms ease;
   --transition-slow: 300ms ease;
 }
 
-:root[data-theme='light'] {
-  color-scheme: light;
-  --color-white: #ffffff;
-  --color-cream: #fafaf9;
-  --color-stone-50: #f5f5f4;
-  --color-stone-100: #e7e5e4;
-  --color-stone-200: #d6d3d1;
-  --color-stone-300: #a8a29e;
-  --color-stone-400: #78716c;
-  --color-stone-500: #57534e;
-  --color-stone-600: #44403c;
-  --color-stone-700: #292524;
-  --color-stone-800: #1c1917;
-  --color-stone-900: #0c0a09;
-  --color-accent: #b45309;
-  --color-accent-soft: #fef3c7;
-  --color-accent-muted: #d97706;
-  --color-success: #15803d;
-  --color-success-soft: #dcfce7;
-  --color-error: #b91c1c;
-  --color-error-soft: #fee2e2;
-  --color-info: #0369a1;
-  --color-info-soft: #e0f2fe;
-  --color-amber-50: #fffbeb;
-  --color-amber-100: #fef3c7;
-  --color-amber-600: #d97706;
-  --color-amber-700: #b45309;
-  --color-amber-800: #92400e;
-  --color-red-600: #dc2626;
-  --color-red-700: #b91c1c;
-  --color-red-800: #991b1b;
-  --color-emerald-700: #047857;
-  --color-green-600: #16a34a;
-  --color-green-700: #15803d;
-  --letterpress-shadow:
-    0px -1px 0px rgba(120, 113, 108, 0.25), 0px 1px 0px rgba(255, 255, 255, 0.45);
-  --grain-opacity: 0.14;
+/*
+ * Dark theme: the default. `:root` above is the light palette; this block applies unless the
+ * visitor chose light (`data-theme='light'`, set by lib/theme.ts and the inline script in
+ * index.html). The stone scale is semantic, not literal: 900 is always the strongest
+ * foreground, white the raised surface and cream the page, so the utilities built on it
+ * (`bg-white`, `text-stone-900`, `text-white` on `bg-stone-900`) invert as a set and
+ * components carry no `dark:` variants. Every other Tailwind palette step a component uses
+ * must be listed here too, or it stays light: tests/unit/theme.test.ts enforces that.
+ */
+:root:not([data-theme='light']) {
+  color-scheme: dark;
+
+  --color-white: #1a1614;
+  --color-cream: #151210;
+  --color-stone-50: #211c19;
+  --color-stone-100: #2c2724;
+  --color-stone-200: #3a3430;
+  --color-stone-300: #6f665e;
+  --color-stone-400: #a8a29e;
+  --color-stone-500: #b8b1ab;
+  --color-stone-600: #cfc9c3;
+  --color-stone-700: #e0dcd7;
+  --color-stone-800: #ece9e5;
+  --color-stone-900: #fafaf9;
+
+  --color-accent: #e8a04c;
+  --color-accent-soft: #2a1d0c;
+  --color-accent-muted: #f0b260;
+
+  --color-success: #86d9a0;
+  --color-success-soft: #16301f;
+  --color-error: #f87171;
+  --color-error-soft: #3b1616;
+  --color-info: #7dc4ee;
+  --color-info-soft: #10293a;
+
+  --color-amber-50: #2a1d0c;
+  --color-amber-100: #3a2810;
+  --color-amber-200: #5a3d14;
+  --color-amber-400: #c98632;
+  --color-amber-600: #e8a04c;
+  --color-amber-700: #f0b260;
+  --color-amber-800: #f5c583;
+  --color-red-50: #2a1212;
+  --color-red-100: #3b1616;
+  --color-red-200: #5c1f1f;
+  --color-red-300: #8a2f2f;
+  --color-red-500: #ef4444;
+  --color-red-600: #f87171;
+  --color-red-700: #fca5a5;
+  --color-red-800: #fecaca;
+  --color-emerald-50: #12291c;
+  --color-emerald-700: #6ee7b7;
+  --color-green-100: #16301f;
+  --color-green-600: #4ade80;
+  --color-green-700: #86efac;
+
+  /* A soft grey shadow disappears on a dark ground; these are deeper so a popover lifts. */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-sm: 0 2px 4px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.55);
+
+  --letterpress-shadow: none;
+  --grain-opacity: 0.06;
 }
 
 /* Base styles */

@@ -24,8 +24,10 @@
     <title>Arxivian</title>
     <script>
       try {
-        if (localStorage.getItem('arxivian-theme') === 'light')
+        if (localStorage.getItem('arxivian-theme') === 'light') {
           document.documentElement.dataset.theme = 'light'
+          document.querySelector('meta[name="theme-color"]').content = '#fafaf9'
+        }
       } catch (e) {}
     </script>
   </head>

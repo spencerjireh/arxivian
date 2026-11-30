@@ -24,9 +24,11 @@ export default function TopNav() {
   const { isSignedIn } = useSession()
   const { pathname } = useLocation()
   const items = isSignedIn ? [...publicItems, ...accountItems] : publicItems
+  // The letterhead lines up with the page under it: the paper page is the one wide layout.
+  const wide = pathname.startsWith('/papers/')
 
   return (
-    <header className="mx-auto w-full max-w-3xl px-6">
+    <header className={clsx('mx-auto w-full px-6', wide ? 'max-w-7xl' : 'max-w-3xl')}>
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-stone-300 pt-6 pb-4">
         <Link
           to="/"
@@ -42,7 +44,10 @@ export default function TopNav() {
           />
           Arxivian
         </Link>
-        <nav aria-label="Primary" className="flex min-w-0 items-center gap-4 sm:gap-5">
+        <nav
+          aria-label="Primary"
+          className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 sm:gap-x-5"
+        >
           {items.map(({ path, label }) => {
             const active = matchesNav(path, pathname)
             return (

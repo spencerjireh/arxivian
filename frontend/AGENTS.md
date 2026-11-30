@@ -68,7 +68,8 @@ a request that carried a token (`api-client.ts` or `stream-chat.ts`) runs that h
 drop the `me` query, Clerk sign-out, `/sign-in`. Everything else reads auth through
 `lib/auth.ts::useSession()`, which masks `me` and `user` to null when signed out; only
 `features/auth` imports Clerk. `components/layout/Layout.tsx` is a document page (window scroll):
-`TopNav` (a letterhead set in the feed column, not a full-width bar, and not sticky: Feed,
+`TopNav` (a letterhead set in the page column, `max-w-3xl` except on the wide paper page, not
+a full-width bar, and not sticky: Feed,
 About, Pricing; Library, Settings and `UserMenu` when signed in; `SignInLink` otherwise), the
 page, `Footer` (privacy link and the theme switch). There is no sidebar and no onboarding gate.
 Sign-in returns to `location.state.from` (`lib/nav.ts::returnPathFrom`, same-origin paths
@@ -82,8 +83,8 @@ everything else runs in the browser. The query key carries only the server param
 `q`, repeated `category`, `tier` laptop / consumer / datacenter as "runs on at most",
 `code=1`) is parsed, written and applied by the pure `features/feed/lib/feedView.ts`
 (`feedViewFromSearch`, `writeFeedView`, `applyView`), so a filter change never refetches.
-`FeedToolbar` sits directly under the letterhead and sticks to the top of the window: Ranked / Newest, the search box (filters
-as you type; the URL write is debounced 150 ms, and a URL change from Back or a pasted link
+`FeedToolbar` sits directly under the letterhead and sticks to the top of the window:
+Ranked / Newest, the search box (filters as you type; the URL write is debounced 150 ms, and a URL change from Back or a pasted link
 wins over the draft), `WeekSelector`, and a `Popover` holding `FeedFilters`. The page `h1`
 ("Week of ...") is screen-reader only; the count line under the toolbar
 reads "37 of 240 papers" when the view narrows the week and "top 500 of 576 papers" when
@@ -140,16 +141,20 @@ remark-math/KaTeX, arXiv links, Prism); the privacy page uses the same component
 
 ## Theme
 
-Dark is the default. `src/index.css` defines the colour tokens on `:root` and restores the
-original light palette under `:root[data-theme='light']`. The stone scale is semantic, not
-literal: `stone-900` is always the strongest foreground, `white` the raised surface and
-`cream` the page, so existing utilities (`bg-white`, `text-stone-900`, `text-white` on
-`bg-stone-900`) invert as a set and components carry no `dark:` variants. The Tailwind amber,
-red, green and emerald steps the components use are re-pointed the same way; a new palette
-step needs both values added there. Never hard-code a hex for a themed surface.
-`lib/theme.ts` reads and writes the choice (`localStorage` key `arxivian-theme`), the footer
-button switches it, and an inline script in `index.html` applies a stored light choice before
-first paint. The owl mark is near-black, so every `<img>` of it carries `.logo-disc`.
+Dark is the default. In `src/index.css`, `:root` holds the light palette unchanged and
+`:root:not([data-theme='light'])` holds the dark one, so light is the pre-existing look and
+dark is additive. The stone scale is semantic, not literal: `stone-900` is always the
+strongest foreground, `white` the raised surface and `cream` the page, so existing utilities
+(`bg-white`, `text-stone-900`, `text-white` on `bg-stone-900`) invert as a set and components
+carry no `dark:` variants. The catch is that a Tailwind palette step the dark block does not
+list, or a hex in a class, silently stays light. `tests/unit/theme.test.ts` fails on both: a
+new step (`bg-blue-50`) needs a dark value added to the block, and a themed surface uses a
+token, never a hex (the Prism code block is the one allow-listed exception). Shadows are
+deeper in dark for the same reason. `lib/theme.ts` reads and writes the choice
+(`localStorage` key `arxivian-theme`) and keeps `<meta name="theme-color">` in step; the
+footer button switches it, and an inline script in `index.html` applies a stored light choice
+before first paint. The OS `prefers-color-scheme` is deliberately not consulted: dark is the
+product default. The owl mark is near-black, so every `<img>` of it carries `.logo-disc`.
 
 ## Browser telemetry
 
