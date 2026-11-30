@@ -165,3 +165,26 @@ class TestRoleClientsReachTheirCallSites:
             get_agent_service(MagicMock(), uuid4(), MagicMock(), MagicMock())
 
         role.assert_called_once()
+
+
+class TestArxivClientFactory:
+    def test_pacing_and_backoff_settings_reach_the_client(self):
+        from src.factories import get_arxiv_client
+
+        settings = MagicMock(
+            arxiv_page_delay_seconds=9.0,
+            arxiv_rate_limit_max_retries=2,
+            arxiv_rate_limit_backoff_seconds=11.0,
+            arxiv_rate_limit_backoff_max_seconds=44.0,
+        )
+        get_arxiv_client.cache_clear()
+        try:
+            with patch("src.factories.get_settings", return_value=settings):
+                client = get_arxiv_client()
+        finally:
+            get_arxiv_client.cache_clear()
+
+        assert client.client.delay_seconds == 9.0
+        assert client.rate_limit_max_retries == 2
+        assert client.rate_limit_backoff_seconds == 11.0
+        assert client.rate_limit_backoff_max_seconds == 44.0

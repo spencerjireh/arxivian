@@ -150,6 +150,16 @@ class TestCeleryAppConfiguration:
         daily_cleanup = celery_app.conf.beat_schedule["daily-cleanup"]
         assert daily_cleanup["task"] == "src.tasks.cleanup_tasks.cleanup_task"
 
+    def test_weekly_triage_is_wired_to_its_cron_setting(self):
+        """The schedule comes from TRIAGE_SCHEDULE_CRON, which is how it moved off :00."""
+        from celery.schedules import crontab
+
+        from src.celery_app import celery_app, parse_cron, settings
+
+        weekly_triage = celery_app.conf.beat_schedule["weekly-triage"]
+        assert weekly_triage["task"] == "src.tasks.triage_tasks.triage_new_papers_task"
+        assert weekly_triage["schedule"] == crontab(**parse_cron(settings.triage_schedule_cron))
+
     def test_celery_app_uses_redbeat_scheduler(self):
         """Verify the celery app uses RedBeat scheduler."""
         from src.celery_app import celery_app

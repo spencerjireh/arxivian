@@ -179,7 +179,29 @@ one failing is logged as `triage_category_failed`, named in `failed_categories` 
 returns nothing at all reports `status=failed` rather than an empty success, because
 "nothing crawled" and "nothing qualified" must not look alike. Note arXiv tolerated
 `TRIAGE_MAX_PER_CATEGORY=500` (5 pages) twice and 429'd at 1500, so going wider needs
-slower paging, not just a bigger number),
+slower paging, not just a bigger number. **Rate limiting**: the 06:00 runs of 2026-11-16,
+-23 and -30 were answered 429 on page 2 or 3 and the last two crawled nothing, because
+`arxiv.Client` re-requested a refused page three times ~3s apart and gave up. Its retries
+are now off (`num_retries=0`) and `ArxivClient._execute_date_filtered_search` owns them:
+on a 429/503 it waits `Retry-After` when arXiv sends one (read by a `requests` response
+hook, since `arxiv.HTTPError` carries only the status), else
+`ARXIV_RATE_LIMIT_BACKOFF_SECONDS` doubling per retry, each wait capped at
+`ARXIV_RATE_LIMIT_BACKOFF_MAX_SECONDS`, at most `ARXIV_RATE_LIMIT_MAX_RETRIES` times per
+category (30 + 60 + 120 + 240 = 450s by default; 4 x 300 = 1200s if every `Retry-After` is
+at the cap), then resumes at the failed page (`client.results(search, offset=...)`), so
+pages already fetched are kept. Other transient page failures get three immediate retries.
+When it gives up it raises `ArxivCrawlInterruptedError` carrying the papers so far and
+`next_offset`; triage keeps those papers and, after the first pass over every category,
+retries each failed one once from that offset (`triage_category_retry` /
+`triage_category_recovered`) before deciding the crawl is empty. `triage_category_failed`
+is therefore logged per failed attempt; `failed_categories` on `triage_completed` is what
+remained failed after the retry, and such a category may still have contributed partial
+pages. Requests are `ARXIV_PAGE_DELAY_SECONDS` apart and categories
+`ARXIV_CRAWL_PAUSE_SECONDS` apart. The whole crawl phase is bounded by
+`TRIAGE_CRAWL_BUDGET_SECONDS` (1500, clamped to half of `TRIAGE_TASK_TIMEOUT`): no backoff
+starts that would end past it, no page is read and no category or retry starts after it,
+so the overrun is one request in flight and classification keeps the rest of the 3000s.
+The schedule is Monday 06:17 UTC, off the top of the hour on purpose),
 `score_tasks` (Stage 2; retries only on no-full-text / TypeSafe transient errors, honors
 `retry_after`), `digest_tasks` (**nightly**: it only ranks scores created inside the current
 ISO week and the feed reads nothing but `digest.ranking`, so a weekly build hid everything
@@ -264,7 +286,7 @@ generated release notes (`release.yml`). Moving the stack between servers:
   src.tasks.triage_tasks.triage_new_papers_task` (same for `digest_tasks.build_digest_task`).
 - Compose env wiring: only variables listed under a service's `environment:` reach that
   container. Settings are validated at import, so `celery-beat` carries `CLERK_DOMAIN` plus
-  the schedule crons; feed knobs (`TRIAGE_*`, `ONDEMAND_SCORE_LOCK_SECONDS`) are on `app`
+  the schedule crons; feed knobs (`TRIAGE_*`, `ARXIV_*`, `ONDEMAND_SCORE_LOCK_SECONDS`) are on `app`
   and `celery-worker`, the `ONDEMAND_SCORE_DAILY_*` budgets on `app` only.
   `TYPESAFE_API_KEY` is required for `backend` and `worker`.
 - Semantic Scholar runs keyless and is now only the paper-scoped chat tool (ARX-73): a Redis

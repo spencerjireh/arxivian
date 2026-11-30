@@ -34,4 +34,20 @@ class TestSettings:
         settings = Settings(clerk_domain=_CLERK)
         assert settings.typesafe_model == "jev-1.13.0"
         assert settings.typesafe_timeout_seconds == 60
-        assert settings.arxiv_crawl_pause_seconds == 3
+
+    def test_arxiv_crawl_defaults(self):
+        settings = Settings(clerk_domain=_CLERK)
+        assert settings.arxiv_crawl_pause_seconds == 30
+        assert settings.arxiv_page_delay_seconds == 5.0
+        assert settings.arxiv_rate_limit_max_retries == 4
+        assert settings.arxiv_rate_limit_backoff_seconds == 30.0
+        assert settings.arxiv_rate_limit_backoff_max_seconds == 300.0
+        assert settings.triage_crawl_budget_seconds == 1500
+        # The crawl budget has to leave classification its share of the task's limit.
+        assert settings.triage_crawl_budget_seconds <= settings.triage_task_timeout // 2
+
+    def test_triage_runs_off_the_top_of_the_hour(self):
+        settings = Settings(clerk_domain=_CLERK)
+        minute = settings.triage_schedule_cron.split()[0]
+        assert minute == "17"
+        assert settings.triage_schedule_cron == "17 6 * * 1"

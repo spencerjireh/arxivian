@@ -47,7 +47,13 @@ from src.utils.pdf_parser import PDFParser
 
 @lru_cache(maxsize=1)
 def get_arxiv_client() -> ArxivClient:
-    return ArxivClient()
+    settings = get_settings()
+    return ArxivClient(
+        page_delay_seconds=settings.arxiv_page_delay_seconds,
+        rate_limit_max_retries=settings.arxiv_rate_limit_max_retries,
+        rate_limit_backoff_seconds=settings.arxiv_rate_limit_backoff_seconds,
+        rate_limit_backoff_max_seconds=settings.arxiv_rate_limit_backoff_max_seconds,
+    )
 
 
 @lru_cache(maxsize=1)

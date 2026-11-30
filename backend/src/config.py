@@ -119,7 +119,10 @@ class Settings(BaseSettings):
     cleanup_retention_days: int = 90
 
     # Stage 1 triage (scoring pipeline entry point)
-    triage_schedule_cron: str = "0 6 * * 1"  # Weekly Monday 6am UTC
+    # Weekly, Monday 06:17 UTC. Deliberately off the top of the hour, when every cron job
+    # on the internet hits arXiv at once: the 06:00 runs of 2026-11-16, -23 and -30 were
+    # answered 429 on page 2 or 3 while a request from the same host off the hour got 200.
+    triage_schedule_cron: str = "17 6 * * 1"
     triage_categories: list[str] = ["cs.LG", "cs.CL", "cs.CV", "cs.AI"]
     triage_lookback_days: int = 7
     # Raised from 100 after ARX-70's coverage line showed every category stopping at
@@ -131,8 +134,24 @@ class Settings(BaseSettings):
     # `window_start` means this is still too low.
     triage_max_per_category: int = 500
     # Pause between per-category arXiv crawls so the weekly triage does not trip arXiv's
-    # rate limit (ARX-16). The arxiv.Client keeps its own per-page delay on top.
-    arxiv_crawl_pause_seconds: int = 3
+    # rate limit (ARX-16). The arxiv.Client keeps its own per-page delay on top. Raised
+    # from 3, which was no pause at all: it equalled the page delay, so four categories
+    # read to arXiv as one unbroken 20-page scan.
+    arxiv_crawl_pause_seconds: int = 30
+    # Minimum gap between any two arXiv API requests from one process. arXiv asks for 3s;
+    # 3s is what was being rate-limited, and the extra costs ~40s over a full crawl.
+    arxiv_page_delay_seconds: float = 5.0
+    # On a 429/503 a date-filtered crawl waits `Retry-After` when arXiv sends one, else
+    # backoff * 2^n, each wait held under the max, at most max_retries times per category:
+    # 30 + 60 + 120 + 240 = 450s with the defaults. Then it resumes at the failed page.
+    arxiv_rate_limit_max_retries: int = 4
+    arxiv_rate_limit_backoff_seconds: float = 30.0
+    arxiv_rate_limit_backoff_max_seconds: float = 300.0
+    # Wall-clock budget for the whole crawl phase of triage, end-of-run retry included.
+    # No backoff starts if it would end past this and no category starts after it, which
+    # is what keeps a rate-limited crawl from eating the classification phase's share of
+    # `triage_task_timeout`. The task clamps it to half that timeout.
+    triage_crawl_budget_seconds: int = 1500
     # Stage 1 classification calls run concurrently, not one after another. Sequential
     # batches put 4x100 candidates at ~33s per batch past celery_task_timeout, and the
     # SIGKILL discarded the whole run (ARX-67). Keep this modest: the cap exists to stay

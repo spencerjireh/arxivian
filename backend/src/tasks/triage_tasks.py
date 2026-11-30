@@ -20,6 +20,7 @@ See `ARX-55` -> "Stage 1 -- Cheap Triage".
 
 import asyncio
 import hashlib
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -27,6 +28,7 @@ from typing import Any
 from celery.exceptions import SoftTimeLimitExceeded
 
 from src.celery_app import celery_app
+from src.clients.arxiv_client import ArxivCrawlInterruptedError
 from src.config import get_settings
 from src.factories import get_arxiv_client, get_triage_llm_client
 from src.services.scoring_service.triage import (
@@ -121,19 +123,34 @@ def triage_new_papers_task() -> dict[str, Any]:
         # Crawl each category, deduping globally by arxiv_id (first-seen category wins, so
         # cross-listed papers are triaged and enqueued once).
         candidates: dict[str, dict[str, Any]] = {}
-        failed_categories: list[str] = []
-        for i, category in enumerate(settings.triage_categories):
-            if i > 0:
-                # Pace the crawl so back-to-back category scans do not trip arXiv's
-                # rate limit (ARX-16); the arxiv.Client keeps its own per-page delay.
-                await asyncio.sleep(settings.arxiv_crawl_pause_seconds)
+        # The crawl phase's wall-clock budget. The client starts no rate-limit backoff that
+        # would end past it and reads no further page after it, and no category starts
+        # after it, so however arXiv behaves the crawl overruns by at most one request in
+        # flight and classification keeps about half of the task's time limit.
+        crawl_budget = min(settings.triage_crawl_budget_seconds, _TRIAGE_TIMEOUT // 2)
+        crawl_deadline = time.monotonic() + crawl_budget
+        # category -> [papers of it held so far, result index to resume the crawl from].
+        # Only categories whose crawl is unfinished are in here.
+        unfinished: dict[str, list[int]] = {}
+
+        async def crawl(category: str) -> bool:
+            """Crawl one category into `candidates`; False when it did not finish.
+
+            An interrupted crawl still contributes the pages it fetched, and records where
+            to resume so the end-of-run retry does not re-request them.
+            """
+            held, offset = unfinished.get(category, [0, 0])
+            papers: Sequence[Any] = ()
+            finished = True
             try:
                 papers = await arxiv_client.search_papers(
                     query="",
                     categories=[category],
-                    max_results=settings.triage_max_per_category,
+                    max_results=max(settings.triage_max_per_category - held, 1),
                     start_date=start_date,
                     end_date=end_date,
+                    start_offset=offset,
+                    deadline=crawl_deadline,
                 )
             except SoftTimeLimitExceeded:
                 # Must unwind: the run is out of time and the phases below need what is left
@@ -145,9 +162,18 @@ def triage_new_papers_task() -> dict[str, Any]:
                 # unguarded the exception left `_run` and the whole week went unscored, with
                 # cs.CL, cs.CV and cs.AI never attempted. Three categories out of four is a
                 # thinner feed; nothing at all is an outage.
-                failed_categories.append(category)
-                log.error("triage_category_failed", category=category, error=str(exc))
-                continue
+                finished = False
+                if isinstance(exc, ArxivCrawlInterruptedError):
+                    papers = exc.papers
+                    offset = exc.next_offset
+                unfinished[category] = [held + len(papers), offset]
+                log.error(
+                    "triage_category_failed",
+                    category=category,
+                    error=str(exc),
+                    kept_partial=len(papers),
+                    resume_offset=offset,
+                )
             for paper in papers:
                 if paper.arxiv_id in candidates:
                     continue
@@ -157,6 +183,50 @@ def triage_new_papers_task() -> dict[str, Any]:
                     "abstract": paper.abstract,
                     "category": category,
                 }
+            if finished:
+                unfinished.pop(category, None)
+            return finished
+
+        first_pass_failed: list[str] = []
+        for i, category in enumerate(settings.triage_categories):
+            if i > 0:
+                # Pace the crawl so back-to-back category scans do not trip arXiv's
+                # rate limit (ARX-16); the arxiv.Client keeps its own per-page delay.
+                await asyncio.sleep(settings.arxiv_crawl_pause_seconds)
+            if time.monotonic() >= crawl_deadline:
+                # Earlier categories spent the budget backing off. Left for the log and
+                # `failed_categories`; the retry pass below is past the deadline too.
+                first_pass_failed.append(category)
+                log.error(
+                    "triage_category_failed",
+                    category=category,
+                    error="crawl budget exhausted before this category started",
+                    kept_partial=0,
+                    resume_offset=0,
+                )
+                continue
+            if not await crawl(category):
+                first_pass_failed.append(category)
+
+        # One more attempt at whatever failed, before deciding anything about the crawl.
+        # By now the earlier categories' paging and pauses have put distance between this
+        # request and the one arXiv refused, which is often all a rate limit needs.
+        failed_categories: list[str] = []
+        for category in first_pass_failed:
+            if time.monotonic() >= crawl_deadline:
+                log.error("triage_category_retry_skipped", category=category, budget=crawl_budget)
+                failed_categories.append(category)
+                continue
+            await asyncio.sleep(settings.arxiv_crawl_pause_seconds)
+            log.info(
+                "triage_category_retry",
+                category=category,
+                resume_offset=unfinished.get(category, [0, 0])[1],
+            )
+            if await crawl(category):
+                log.info("triage_category_recovered", category=category)
+            else:
+                failed_categories.append(category)
 
         crawled = list(candidates.values())
         log.info(
