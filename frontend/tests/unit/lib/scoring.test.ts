@@ -1,5 +1,5 @@
 import { bandWord, dimensionFacts, isLowConfidence } from '@/lib/scoring'
-import { matchesNav, returnPathFrom } from '@/lib/nav'
+import { returnPathFrom } from '@/lib/nav'
 import { makeDimension } from '../../fixtures/scores'
 
 describe('scoring helpers', () => {
@@ -56,17 +56,6 @@ describe('scoring helpers', () => {
   it('low confidence below 0.5', () => {
     expect(isLowConfidence(0.49)).toBe(true)
     expect(isLowConfidence(0.5)).toBe(false)
-  })
-})
-
-describe('matchesNav', () => {
-  it('treats paper detail and the legacy /feed as the feed', () => {
-    expect(matchesNav('/', '/')).toBe(true)
-    expect(matchesNav('/', '/papers/2401.00001')).toBe(true)
-    expect(matchesNav('/', '/feed?week=x')).toBe(true)
-    expect(matchesNav('/', '/about')).toBe(false)
-    expect(matchesNav('/library', '/library')).toBe(true)
-    expect(matchesNav('/library', '/')).toBe(false)
   })
 })
 

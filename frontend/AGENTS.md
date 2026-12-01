@@ -19,7 +19,7 @@ src/main.tsx                 Vite entry: createRoot, maintenance switch, <AppPro
 src/app/provider.tsx         Clerk + QueryClient (global mutation error toast) + ErrorBoundary + Toaster
 src/app/router.tsx           the only router (AuthSession > Layout > lazy routes; ProtectedRoute on account routes)
 src/app/routes/              one file per route
-src/features/feed/           GET /feed: api/get-feed.ts (one request per week), FeedList/FeedPost/FeedToolbar/FeedFilters/WeekSelector/OnboardingPrompt,
+src/features/feed/           GET /feed: api/get-feed.ts (one request per week), FeedList/FeedPost/FeedDock/FeedFilters/WeekSelector/OnboardingPrompt,
                              lib/feedParams.ts (server params) and lib/feedView.ts (client-side sort / search / filters)
 src/features/paper/          paper detail + chat: api/{get-paper-score,get-library,get-conversation,stream-chat,paper-state}.ts,
                              components/ (PaperHeader, CardActions, ScoreBreakdown and its parts, ScopedChatPanel, chat/*),
@@ -28,7 +28,7 @@ src/features/profile/        onboarding form + settings sections; api/update-fee
 src/features/auth/           AuthSession, ProtectedRoute, AuthLayout, OAuthButtons, SignInForm, SignUpForm
 src/features/landing/        /about page sections (Hero, FeatureGrid, Credibility, ...), hooks/useInView.ts
 src/components/ui/           primitives: Button, Chip, Input, Spinner, StatusBlock, AnimatedCollapse, Popover, ErrorBoundary, PageErrorFallback, Toaster, DimensionMeter, SignInLink
-src/components/layout/       Layout, TopNav, UserMenu, Footer, MaintenanceScreen
+src/components/layout/       Layout, TopNav, Dock, UserMenu, Footer, MaintenanceScreen
 src/lib/api-client.ts        fetch wrapper (one request() behind the four verbs); API base is /api (nginx rewrites to /api/v1)
 src/lib/auth.ts              the Clerk wrapper: useSession() (isSignedIn, me, user, signOut) and the me query (GET /users/me)
 src/lib/notifications.ts     the sonner wrapper (notify.success/error/undoable); tests mock this, never sonner
@@ -54,8 +54,8 @@ optionality, the SSE event models come from the stream route's documented 200, a
 
 ## Behavior
 
-React 19 + TypeScript strict + Vite; Tailwind v4 (light-only warm stone theme, tokens in
-`src/index.css`); Clerk auth; React Router v7. The feed is public and lives at `/`
+React 19 + TypeScript strict + Vite; Tailwind v4 (warm stone theme, dark by default, tokens in
+`src/index.css`; see Theme below); Clerk auth; React Router v7. The feed is public and lives at `/`
 (`/feed` and `/chat/*` redirect there, keeping the query string); `/papers/:arxivId`,
 `/about` (the marketing page), `/pricing` and `/privacy` are public too; `/library` and
 `/settings` sit behind `ProtectedRoute`; `/onboarding`, `/sign-in`, `/sign-up` and
@@ -68,8 +68,19 @@ a request that carried a token (`api-client.ts` or `stream-chat.ts`) runs that h
 drop the `me` query, Clerk sign-out, `/sign-in`. Everything else reads auth through
 `lib/auth.ts::useSession()`, which masks `me` and `user` to null when signed out; only
 `features/auth` imports Clerk. `components/layout/Layout.tsx` is a document page (window scroll):
-`TopNav` (Feed, About, Pricing; Library, Settings and `UserMenu` when signed in;
-`SignInLink` otherwise), the page, `Footer`. There is no sidebar and no onboarding gate.
+`TopNav` (a letterhead set in the page column, not a full-width bar, not sticky and identical
+on every route: the wordmark to the feed, About, Pricing, then `UserMenu` -- Library,
+Settings, Sign out -- or a `SignInLink`), the page, `Footer` (privacy link and the theme
+switch). There is no sidebar and no onboarding gate.
+
+One column carries every app page: `.page-column` in `index.css` (`clamp(48rem, 66vw,
+68rem)` wide, so a 720px text width that grows with the window to 1040px) is used by the
+letterhead, the footer, the feed, paper detail, Library and Settings, which is why nothing
+shifts between them. `components/layout/Dock.tsx` is the one persistent control: a floating
+pill at the foot of the window with Feed and Library (signed in), then the children of the
+page that renders it. The feed, paper detail, Library and Settings each render a `Dock`;
+the marketing, auth and onboarding pages do not. `body:has([data-dock]) footer` pads the
+footer clear of it. `lib/formClasses.ts::dockItemClass` styles an item in the pill.
 Sign-in returns to `location.state.from` (`lib/nav.ts::returnPathFrom`, same-origin paths
 only) through `OAuthButtons`' `redirectUrlComplete`; every sign-in prompt is
 `components/ui/SignInLink.tsx`.
@@ -81,9 +92,12 @@ everything else runs in the browser. The query key carries only the server param
 `q`, repeated `category`, `tier` laptop / consumer / datacenter as "runs on at most",
 `code=1`) is parsed, written and applied by the pure `features/feed/lib/feedView.ts`
 (`feedViewFromSearch`, `writeFeedView`, `applyView`), so a filter change never refetches.
-`FeedToolbar` is the sticky bar under the top nav: Ranked / Newest, the search box (filters
-as you type; the URL write is debounced 150 ms, and a URL change from Back or a pasted link
-wins over the draft), `WeekSelector`, and a `Popover` holding `FeedFilters`. The header count
+`FeedDock` puts the feed's controls in the dock: Ranked / Newest (one switching button on
+phones), a `Popover` opening upward that holds `FeedFilters`, and a search button whose
+field opens above the pill and stays while a query is set (it filters as you type; the URL
+write is debounced 150 ms, and a URL change from Back or a pasted link wins over the
+draft). `WeekSelector` sits in the page, under the letterhead beside the count line. The
+page `h1` ("Week of ...") is screen-reader only; the count line
 reads "37 of 240 papers" when the view narrows the week and "top 500 of 576 papers" when
 the week beat the cap (`total` against `items.length`); the list is keyed by the view so a
 view change remounts it and only a dismissal animates out; a "Week of ..." link under the
@@ -114,8 +128,13 @@ no dismissed toggle, and `include_dismissed` is dropped from the URL params.
 -> `AttributeChips` -> four always-open `DimensionRow`s (`lib/scoring.ts::bandWord` Strong /
 Mixed / Weak or Pass / Fail, the level label, `dimensionFacts`, the evidence) -> code
 mentions -> `ScoringDetails`, a native `<details>` closed by default that holds the rubric
-version, composite, confidence, `DistributionBar`s and `JudgmentList`s. Anonymous readers
-see `ChatSignInPrompt` instead of the chat panel, and on an unscored paper `PaperPreview`
+version, composite, confidence, `DistributionBar`s and `JudgmentList`s. The page is one
+column; the chat is a panel `PaperDetailPage` opens from the dock's "Ask about this paper"
+button: a sheet from the bottom below `xl`, an overlay on the right edge from `xl` up, so
+the column never moves. It is closed by default, the choice is kept in local storage
+(`arxivian-chat-open`), a `?session=` link opens it, Escape closes it, and it stays mounted
+while closed so a running answer is not aborted. Anonymous readers
+see `ChatSignInPrompt` in that panel instead of the chat, and on an unscored paper `PaperPreview`
 (the 202's `paper` metadata) with a sign-in CTA; `usePaperScore(id, { poll: false })` then
 treats the 202 as final.
 
@@ -135,6 +154,23 @@ query to refresh `chats_used_today`. One markdown renderer
 remark-math/KaTeX, arXiv links, Prism); the privacy page uses the same component map from
 `lib/markdown/`. `features/paper/api/get-paper-score.ts` polls the 202 every 5 s for up to
 3 min. Tiers on the client are `daily_chat_limit` / `chats_used_today` only.
+
+## Theme
+
+Dark is the default. In `src/index.css`, `:root` holds the light palette unchanged and
+`:root:not([data-theme='light'])` holds the dark one, so light is the pre-existing look and
+dark is additive. The stone scale is semantic, not literal: `stone-900` is always the
+strongest foreground, `white` the raised surface and `cream` the page, so existing utilities
+(`bg-white`, `text-stone-900`, `text-white` on `bg-stone-900`) invert as a set and components
+carry no `dark:` variants. The catch is that a Tailwind palette step the dark block does not
+list, or a hex in a class, silently stays light. `tests/unit/theme.test.ts` fails on both: a
+new step (`bg-blue-50`) needs a dark value added to the block, and a themed surface uses a
+token, never a hex (the Prism code block is the one allow-listed exception). Shadows are
+deeper in dark for the same reason. `lib/theme.ts` reads and writes the choice
+(`localStorage` key `arxivian-theme`) and keeps `<meta name="theme-color">` in step; the
+footer button switches it, and an inline script in `index.html` applies a stored light choice
+before first paint. The OS `prefers-color-scheme` is deliberately not consulted: dark is the
+product default. The owl mark is near-black, so every `<img>` of it carries `.logo-disc`.
 
 ## Browser telemetry
 

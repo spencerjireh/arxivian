@@ -1,15 +1,18 @@
 // / route (public): the week as a timeline. One request loads the digest week; sort, search
-// and filters run in the browser (features/feed/lib/feedView.ts) and live in the URL.
+// and filters run in the browser (features/feed/lib/feedView.ts), live in the URL and are
+// set from the dock.
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { AlertCircle, Newspaper, SearchX } from 'lucide-react'
+import Dock from '@/components/layout/Dock'
 import Button from '@/components/ui/Button'
 import Spinner from '@/components/ui/Spinner'
 import StatusBlock from '@/components/ui/StatusBlock'
 import { useFeedWeek } from '@/features/feed/api/get-feed'
 import FeedList from '@/features/feed/components/FeedList'
-import FeedToolbar from '@/features/feed/components/FeedToolbar'
+import FeedDock from '@/features/feed/components/FeedDock'
 import OnboardingPrompt from '@/features/feed/components/OnboardingPrompt'
+import WeekSelector from '@/features/feed/components/WeekSelector'
 import { feedParamsFromSearch, formatWeek } from '@/features/feed/lib/feedParams'
 import {
   applyView,
@@ -152,35 +155,17 @@ export default function FeedPage() {
   }, [previousWeek, search])
 
   return (
-    <div className="mx-auto w-full max-w-3xl px-6 pt-10 pb-16">
-      <header className="pb-4">
-        <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-          <h1 className="font-display text-4xl font-semibold tracking-tight text-stone-900">
-            {data?.week_start ? `Week of ${formatWeek(data.week_start)}` : 'Weekly issue'}
-          </h1>
-          {data && (
-            <span className="font-mono text-sm text-stone-400">
-              {shown.length === loaded.length
-                ? weekCount
-                : `${shown.length} of ${paperCount(loaded.length)}`}
-            </span>
-          )}
-        </div>
-        <p className="mt-2 max-w-xl text-sm text-stone-500">
-          New arXiv papers scored for how implementable they are: how clearly the method is
-          specified, what it takes to run, and whether the data is public.
-        </p>
-      </header>
+    <div className="page-column pb-16">
+      <h1 className="sr-only">
+        {data?.week_start ? `Week of ${formatWeek(data.week_start)}` : 'Weekly issue'}
+      </h1>
 
-      {data && currentWeek && (
-        <FeedToolbar
+      {data ? (
+        <FeedDock
           view={view}
           onViewChange={changeView}
           query={query}
           onQueryChange={setQuery}
-          weeks={knownWeeks}
-          week={currentWeek}
-          onWeekChange={selectWeek}
           categories={categories}
           showDismissed={signedIn}
           includeDismissed={Boolean(params.include_dismissed)}
@@ -188,9 +173,27 @@ export default function FeedPage() {
           onClear={() => clearFilters()}
           filterCount={filterCount}
         />
+      ) : (
+        <Dock />
       )}
 
-      <div className="pt-6">
+      {data && (
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pt-4">
+          {currentWeek && (
+            <WeekSelector weeks={knownWeeks} value={currentWeek} onChange={selectWeek} />
+          )}
+          <p className="text-sm text-stone-400">
+            <span>
+              {shown.length === loaded.length
+                ? weekCount
+                : `${shown.length} of ${paperCount(loaded.length)}`}
+            </span>
+            , scored for how implementable they are
+          </p>
+        </div>
+      )}
+
+      <div className="pt-4">
         <OnboardingPrompt />
       </div>
 

@@ -1,12 +1,4 @@
-// Top-nav active-item matching and the validated post-sign-in return path.
-
-/** Which nav item a pathname belongs to; paper detail pages (and the legacy /feed) count as the feed. */
-export function matchesNav(path: string, pathname: string): boolean {
-  if (path === '/') {
-    return pathname === '/' || pathname.startsWith('/papers') || pathname.startsWith('/feed')
-  }
-  return pathname === path
-}
+// The validated post-sign-in return path.
 
 /**
  * The page to return to after sign-in, read from `location.state.from` (a path string or a

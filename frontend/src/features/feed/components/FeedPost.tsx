@@ -62,7 +62,7 @@ export default function FeedPost({
       onClick={onBodyClick}
       className="cursor-pointer px-4 py-4 transition-colors hover:bg-white sm:px-5"
     >
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_9rem] sm:gap-x-6">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_9rem] sm:gap-x-6 xl:grid-cols-[minmax(0,42rem)_11rem] xl:justify-between">
         <div className="min-w-0">
           <div className="flex items-start justify-between gap-2">
             <p className="text-xs text-stone-500">

@@ -8,9 +8,9 @@ import logoIcon from '@/assets/logo-icon.png'
  */
 export default function MaintenanceScreen() {
   return (
-    <div className="relative flex min-h-screen flex-col items-center justify-center bg-[#FAFAF9] px-6 text-center">
+    <div className="relative flex min-h-screen flex-col items-center justify-center bg-[var(--color-cream)] px-6 text-center">
       <div className="max-w-md">
-        <img src={logoIcon} alt="Arxivian" className="mx-auto mb-8 h-12 w-12" />
+        <img src={logoIcon} alt="Arxivian" className="logo-disc mx-auto mb-8 h-12 w-12" />
         <p className="mb-5 text-xs tracking-[0.2em] text-stone-400 uppercase">Arxivian</p>
         <h1
           className="mb-6 text-4xl leading-tight text-stone-800 sm:text-5xl"

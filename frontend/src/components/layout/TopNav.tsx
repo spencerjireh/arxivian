@@ -1,49 +1,42 @@
-// App shell: the one top nav for every visitor (Feed, About, Pricing; Library, Settings and
-// the account menu when signed in; Sign in otherwise).
+// App shell: the letterhead every page opens with, set in the page column and identical on
+// every route (wordmark to the feed, About, Pricing, then the account menu or Sign in). It
+// scrolls away with the page; the dock carries what has to stay in reach.
 import { Link, useLocation } from 'react-router-dom'
 import clsx from 'clsx'
 import { useSession } from '@/lib/auth'
-import { matchesNav } from '@/lib/nav'
 import SignInLink from '@/components/ui/SignInLink'
 import logoIcon from '@/assets/logo-icon.png'
 import UserMenu from './UserMenu'
 
-const publicItems = [
-  { path: '/', label: 'Feed' },
+const items = [
   { path: '/about', label: 'About' },
   { path: '/pricing', label: 'Pricing' },
-] as const
-
-const accountItems = [
-  { path: '/library', label: 'Library' },
-  { path: '/settings', label: 'Settings' },
 ] as const
 
 export default function TopNav() {
   const { isSignedIn } = useSession()
   const { pathname } = useLocation()
-  const items = isSignedIn ? [...publicItems, ...accountItems] : publicItems
 
   return (
-    <header className="sticky top-0 z-50 border-b border-stone-200 bg-white/95 backdrop-blur-sm">
-      <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
+    <header className="page-column">
+      <div className="flex items-center justify-between gap-4 border-b border-stone-300 pt-6 pb-4">
         <Link
           to="/"
-          className="font-display flex shrink-0 items-center gap-2 text-xl font-semibold tracking-tight text-stone-900"
+          className="font-display flex shrink-0 items-center gap-3 text-2xl leading-none font-semibold tracking-tight text-stone-900 sm:text-3xl"
         >
           <img
             src={logoIcon}
             alt=""
-            className="h-6 w-auto"
-            width={24}
-            height={24}
+            className="logo-disc h-6 w-6 sm:h-7 sm:w-7"
+            width={28}
+            height={28}
             aria-hidden="true"
           />
           Arxivian
         </Link>
-        <nav aria-label="Primary" className="flex min-w-0 items-center gap-4 sm:gap-5">
+        <nav aria-label="Primary" className="flex min-w-0 items-center gap-x-4 sm:gap-x-5">
           {items.map(({ path, label }) => {
-            const active = matchesNav(path, pathname)
+            const active = pathname === path
             return (
               <Link
                 key={path}

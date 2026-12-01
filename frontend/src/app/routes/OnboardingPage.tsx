@@ -19,7 +19,7 @@ export default function OnboardingPage() {
     <div className="paper-grain flex min-h-screen items-center justify-center bg-[var(--color-cream)] p-6">
       <div className="animate-fade-in-up relative z-10 w-full max-w-2xl rounded-xl border border-stone-200 bg-white p-8 shadow-md">
         <div className="mb-6 flex items-center gap-3">
-          <img src={logoIcon} alt="" className="h-8 w-auto" aria-hidden="true" />
+          <img src={logoIcon} alt="" className="logo-disc h-8 w-auto" aria-hidden="true" />
           <div>
             <h1 className="font-display text-2xl font-semibold text-stone-900">
               Shape your first digest

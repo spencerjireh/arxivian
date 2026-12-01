@@ -60,6 +60,8 @@
  */
 
 :root {
+  color-scheme: light;
+
   /* Typography */
   --font-display: 'Cormorant Garamond', Georgia, 'Times New Roman', serif;
   --font-body: 'DM Sans', system-ui, -apple-system, sans-serif;
@@ -117,10 +119,82 @@
   --shadow-md: 0 4px 12px rgba(28, 25, 23, 0.08);
   --shadow-lg: 0 8px 24px rgba(28, 25, 23, 0.1);
 
+  /* Decoration that only reads on one ground */
+  --letterpress-shadow:
+    0px -1px 0px rgba(120, 113, 108, 0.25), 0px 1px 0px rgba(255, 255, 255, 0.45);
+  --grain-opacity: 0.14;
+
   /* Transitions */
   --transition-fast: 150ms ease;
   --transition-base: 200ms ease;
   --transition-slow: 300ms ease;
+}
+
+/*
+ * Dark theme: the default. `:root` above is the light palette; this block applies unless the
+ * visitor chose light (`data-theme='light'`, set by lib/theme.ts and the inline script in
+ * index.html). The stone scale is semantic, not literal: 900 is always the strongest
+ * foreground, white the raised surface and cream the page, so the utilities built on it
+ * (`bg-white`, `text-stone-900`, `text-white` on `bg-stone-900`) invert as a set and
+ * components carry no `dark:` variants. Every other Tailwind palette step a component uses
+ * must be listed here too, or it stays light: tests/unit/theme.test.ts enforces that.
+ */
+:root:not([data-theme='light']) {
+  color-scheme: dark;
+
+  --color-white: #1a1614;
+  --color-cream: #151210;
+  --color-stone-50: #211c19;
+  --color-stone-100: #2c2724;
+  --color-stone-200: #3a3430;
+  --color-stone-300: #6f665e;
+  --color-stone-400: #a8a29e;
+  --color-stone-500: #b8b1ab;
+  --color-stone-600: #cfc9c3;
+  --color-stone-700: #e0dcd7;
+  --color-stone-800: #ece9e5;
+  --color-stone-900: #fafaf9;
+
+  --color-accent: #e8a04c;
+  --color-accent-soft: #2a1d0c;
+  --color-accent-muted: #f0b260;
+
+  --color-success: #86d9a0;
+  --color-success-soft: #16301f;
+  --color-error: #f87171;
+  --color-error-soft: #3b1616;
+  --color-info: #7dc4ee;
+  --color-info-soft: #10293a;
+
+  --color-amber-50: #2a1d0c;
+  --color-amber-100: #3a2810;
+  --color-amber-200: #5a3d14;
+  --color-amber-400: #c98632;
+  --color-amber-600: #e8a04c;
+  --color-amber-700: #f0b260;
+  --color-amber-800: #f5c583;
+  --color-red-50: #2a1212;
+  --color-red-100: #3b1616;
+  --color-red-200: #5c1f1f;
+  --color-red-300: #8a2f2f;
+  --color-red-500: #ef4444;
+  --color-red-600: #f87171;
+  --color-red-700: #fca5a5;
+  --color-red-800: #fecaca;
+  --color-emerald-50: #12291c;
+  --color-emerald-700: #6ee7b7;
+  --color-green-100: #16301f;
+  --color-green-600: #4ade80;
+  --color-green-700: #86efac;
+
+  /* A soft grey shadow disappears on a dark ground; these are deeper so a popover lifts. */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-sm: 0 2px 4px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.55);
+
+  --letterpress-shadow: none;
+  --grain-opacity: 0.06;
 }
 
 /* Base styles */
@@ -360,7 +434,7 @@ input[type='range']::-moz-range-thumb {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 600'%3E%3Cfilter id='a'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.65' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23a)'/%3E%3C/svg%3E");
   background-repeat: repeat;
   background-size: 200px;
-  opacity: 0.14;
+  opacity: var(--grain-opacity);
   pointer-events: none;
   z-index: 0;
 }
@@ -369,16 +443,19 @@ input[type='range']::-moz-range-thumb {
 .hero-vignette {
   position: absolute;
   inset: 0;
-  background: radial-gradient(ellipse 70% 60% at 50% 40%, #fdfcfa 0%, #fafaf9 40%, #f0eeeb 100%);
+  background: radial-gradient(
+    ellipse 70% 60% at 50% 40%,
+    var(--color-white) 0%,
+    var(--color-cream) 40%,
+    var(--color-stone-50) 100%
+  );
   pointer-events: none;
   z-index: 0;
 }
 
 /* Letterpress text effect -- debossed type simulation */
 .letterpress {
-  text-shadow:
-    0px -1px 0px rgba(120, 113, 108, 0.25),
-    0px 1px 0px rgba(255, 255, 255, 0.45);
+  text-shadow: var(--letterpress-shadow);
 }
 
 /* Dot grid background -- graph paper for features section */
@@ -508,4 +585,26 @@ input[type='range']::-moz-range-thumb {
   transform: rotate(45deg);
   border: 1px solid var(--color-stone-300);
   background-color: var(--color-cream);
+}
+
+/* The one page column: letterhead, feed, paper, library and settings share it, so nothing
+   shifts between pages. It grows with the window between a 720px and a 1040px text width. */
+.page-column {
+  width: 100%;
+  max-width: clamp(48rem, 66vw, 68rem);
+  margin-inline: auto;
+  padding-inline: 1.5rem;
+}
+
+/* The floating dock sits over the bottom of the window; the footer clears it. */
+body:has([data-dock]) footer {
+  padding-bottom: 5rem;
+}
+
+/* The owl mark is drawn in near-black, so it sits on a light disc that reads on both themes. */
+.logo-disc {
+  border-radius: 9999px;
+  background-color: #fafaf9;
+  padding: 0.2em;
+  box-sizing: content-box;
 }
