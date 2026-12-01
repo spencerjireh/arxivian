@@ -18,6 +18,8 @@ interface PopoverProps {
   children: React.ReactNode | ((close: () => void) => React.ReactNode)
   triggerProps?: TriggerProps
   panelClassName?: string
+  /** Which side of the trigger the panel opens on; `above` suits a control at the window's foot. */
+  placement?: 'below' | 'above'
 }
 
 const FOCUSABLE = 'input, button, select, textarea, a[href], [tabindex]:not([tabindex="-1"])'
@@ -33,6 +35,7 @@ export default function Popover({
   children,
   triggerProps,
   panelClassName,
+  placement = 'below',
 }: PopoverProps) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
@@ -91,7 +94,8 @@ export default function Popover({
           aria-label={label}
           tabIndex={-1}
           className={clsx(
-            'absolute inset-x-0 top-full z-50 mt-2 rounded-xl border border-stone-200 bg-white p-4 shadow-lg',
+            'absolute inset-x-0 z-50 rounded-xl border border-stone-200 bg-white p-4 shadow-lg',
+            placement === 'above' ? 'bottom-full mb-2' : 'top-full mt-2',
             'sm:inset-x-auto sm:right-0 sm:w-80',
             panelClassName
           )}

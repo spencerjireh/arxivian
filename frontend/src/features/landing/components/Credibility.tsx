@@ -27,7 +27,7 @@ export default function Credibility() {
   return (
     <section
       id="credibility"
-      className="relative z-10 bg-[#FAFAF9] px-4 pb-24 sm:px-6 sm:pb-32 lg:px-8"
+      className="relative z-10 bg-[var(--color-cream)] px-4 pb-24 sm:px-6 sm:pb-32 lg:px-8"
     >
       <SectionDivider className="mb-16" />
 

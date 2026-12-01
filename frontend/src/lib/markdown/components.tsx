@@ -96,7 +96,7 @@ export const markdownComponents: Components = {
     const { children, className, node, ...rest } = props
     const isBlock = !!node?.position && /language-/.test(className || '')
     return isBlock ? (
-      <pre className="my-4 overflow-x-auto rounded-xl bg-[#282c34] p-4 text-sm text-stone-200">
+      <pre className="my-4 overflow-x-auto rounded-xl bg-[#282c34] p-4 text-sm text-[#d6d3d1]">
         <code>{codeText(children)}</code>
       </pre>
     ) : (

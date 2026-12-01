@@ -60,6 +60,7 @@ describe('ScopedChatPanel', () => {
         paperTitle="T"
         sessionId={null}
         onSessionChange={onSessionChange}
+        onClose={vi.fn()}
       />
     )
     expect(useChatMock).toHaveBeenCalledWith(
@@ -80,6 +81,7 @@ describe('ScopedChatPanel', () => {
         paperTitle="T"
         sessionId="s1"
         onSessionChange={onSessionChange}
+        onClose={vi.fn()}
       />
     )
     fireEvent.change(screen.getByLabelText('Thread'), { target: { value: '' } })
@@ -98,6 +100,7 @@ describe('ScopedChatPanel', () => {
         paperTitle="T"
         sessionId="s1"
         onSessionChange={vi.fn()}
+        onClose={vi.fn()}
       />
     )
     expect(document.querySelector('.animate-spin')).toBeInTheDocument()
@@ -114,6 +117,7 @@ describe('ScopedChatPanel', () => {
         paperTitle="T"
         sessionId="s1"
         onSessionChange={vi.fn()}
+        onClose={vi.fn()}
       />
     )
     expect(screen.getByText('What is it?')).toBeInTheDocument()

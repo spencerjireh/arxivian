@@ -15,34 +15,37 @@ function renderNav(path = '/') {
   )
 }
 
+function linkNames() {
+  return screen.getAllByRole('link').map((l) => l.textContent?.trim())
+}
+
 beforeEach(() => {
   resetSession()
 })
 
 describe('TopNav', () => {
-  it('shows Feed, About, Pricing and a sign-in link with the return path when signed out', () => {
-    renderNav('/papers/2401.00001')
-    const links = screen.getAllByRole('link').map((l) => l.textContent?.trim())
-    expect(links).toEqual(['Arxivian', 'Feed', 'About', 'Pricing', 'Sign in'])
+  it('shows the same links on every page, with a sign-in link when signed out', () => {
+    const { unmount } = renderNav('/papers/2401.00001')
+    expect(linkNames()).toEqual(['Arxivian', 'About', 'Pricing', 'Sign in'])
+    expect(screen.getByRole('link', { name: 'Arxivian' })).toHaveAttribute('href', '/')
     expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/sign-in')
     expect(screen.queryByRole('button', { name: 'Account menu' })).not.toBeInTheDocument()
+    unmount()
+    renderNav('/about')
+    expect(linkNames()).toEqual(['Arxivian', 'About', 'Pricing', 'Sign in'])
+    expect(screen.getByRole('link', { name: 'About' })).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByRole('link', { name: 'Pricing' })).not.toHaveAttribute('aria-current')
   })
 
-  it('marks the feed active on a paper detail page', () => {
-    renderNav('/papers/2401.00001')
-    expect(screen.getByRole('link', { name: 'Feed' })).toHaveAttribute('aria-current', 'page')
-    expect(screen.getByRole('link', { name: 'About' })).not.toHaveAttribute('aria-current')
-  })
-
-  it('adds Library, Settings and the account menu when signed in', async () => {
+  it('swaps Sign in for an account menu holding Library, Settings and Sign out', async () => {
     mockSession.isSignedIn = true
     renderNav('/settings')
-    expect(screen.getByRole('link', { name: 'Library' })).toHaveAttribute('href', '/library')
-    expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page')
-    expect(screen.queryByRole('link', { name: 'Sign in' })).not.toBeInTheDocument()
+    expect(linkNames()).toEqual(['Arxivian', 'About', 'Pricing'])
 
     fireEvent.click(screen.getByRole('button', { name: 'Account menu' }))
     expect(screen.getByText('Test User')).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Library' })).toHaveAttribute('href', '/library')
+    expect(screen.getByRole('menuitem', { name: 'Settings' })).toHaveAttribute('href', '/settings')
     fireEvent.click(screen.getByRole('menuitem', { name: /Sign out/ }))
     await vi.waitFor(() => expect(mockSession.signOut).toHaveBeenCalledTimes(1))
   })

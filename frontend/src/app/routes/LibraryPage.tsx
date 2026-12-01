@@ -1,6 +1,7 @@
 // /library route: the caller's papers grouped Saved / Implementing / Shipped (GET /users/me/library).
 import { Link } from 'react-router-dom'
 import { AlertCircle, BookOpen } from 'lucide-react'
+import Dock from '@/components/layout/Dock'
 import Chip from '@/components/ui/Chip'
 import Spinner from '@/components/ui/Spinner'
 import StatusBlock from '@/components/ui/StatusBlock'
@@ -24,7 +25,8 @@ export default function LibraryPage() {
   const total = GROUPS.reduce((n, g) => n + library[g.key].length, 0)
 
   return (
-    <div className="mx-auto w-full max-w-3xl px-6 py-10">
+    <div className="page-column py-10">
+      <Dock />
       <div className="pb-6">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="font-display text-3xl font-semibold text-stone-900">Library</h1>

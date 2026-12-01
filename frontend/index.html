@@ -20,7 +20,16 @@
       type="font/woff2"
       crossorigin
     />
+    <meta name="theme-color" content="#151210" />
     <title>Arxivian</title>
+    <script>
+      try {
+        if (localStorage.getItem('arxivian-theme') === 'light') {
+          document.documentElement.dataset.theme = 'light'
+          document.querySelector('meta[name="theme-color"]').content = '#fafaf9'
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>

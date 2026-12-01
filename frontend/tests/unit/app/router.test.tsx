@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { mockAuth } from '../../mocks/clerk'
@@ -110,12 +110,13 @@ describe('App routes', () => {
     expect(await screen.findByRole('heading', { name: /Paper detail stub/ })).toBeInTheDocument()
   })
 
-  it('shows the account links in the nav when signed in', async () => {
+  it('shows the account links in the account menu when signed in', async () => {
     mockAuth.isSignedIn = true
     renderAt('/library')
     expect(await screen.findByRole('heading', { name: /Library stub/ })).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Library' })).toHaveAttribute('href', '/library')
-    expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute('href', '/settings')
+    fireEvent.click(screen.getByRole('button', { name: 'Account menu' }))
+    expect(screen.getByRole('menuitem', { name: 'Library' })).toHaveAttribute('href', '/library')
+    expect(screen.getByRole('menuitem', { name: 'Settings' })).toHaveAttribute('href', '/settings')
     expect(screen.queryByRole('link', { name: 'Sign in' })).not.toBeInTheDocument()
   })
 

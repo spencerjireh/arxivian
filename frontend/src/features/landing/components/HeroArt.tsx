@@ -22,7 +22,7 @@ export default function HeroArt({ className }: { className?: string }) {
     >
       <defs>
         <pattern id="hero-dots" width="4" height="4" patternUnits="userSpaceOnUse">
-          <circle cx="2" cy="2" r="0.18" fill="#a8a29e" />
+          <circle cx="2" cy="2" r="0.18" fill="var(--color-stone-300)" />
         </pattern>
       </defs>
       <rect width="100" height="100" fill="url(#hero-dots)" opacity="0.5" />
@@ -33,7 +33,7 @@ export default function HeroArt({ className }: { className?: string }) {
           y={g.y}
           fontSize={g.size / 4}
           fontFamily="ui-serif, Georgia, serif"
-          fill="#57534e"
+          fill="var(--color-stone-500)"
           opacity={g.opacity}
         >
           {g.text}

@@ -60,7 +60,7 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
       }
 
       return (
-        <div style={{ padding: '1rem', color: '#78716C' }}>
+        <div style={{ padding: '1rem', color: 'var(--color-stone-400)' }}>
           <p>Something went wrong.</p>
         </div>
       )
