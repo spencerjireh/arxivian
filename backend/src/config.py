@@ -119,20 +119,46 @@ class Settings(BaseSettings):
     cleanup_retention_days: int = 90
 
     # Stage 1 triage (scoring pipeline entry point)
-    triage_schedule_cron: str = "0 6 * * 1"  # Weekly Monday 6am UTC
+    # Weekly, Tuesday 06:17 UTC, over the Monday-to-Sunday week that ended two days
+    # earlier. Tuesday because arXiv releases weekend and late-Friday submissions on Monday
+    # evening US time: a Monday-morning crawl measured 2876 papers for a week that held
+    # 3700 a day later, and nothing ever went back for the rest. Off the top of the hour
+    # because that is when every cron job on the internet hits arXiv at once.
+    triage_schedule_cron: str = "17 6 * * 2"
     triage_categories: list[str] = ["cs.LG", "cs.CL", "cs.CV", "cs.AI"]
-    triage_lookback_days: int = 7
-    # Raised from 100 after ARX-70's coverage line showed every category stopping at
-    # `max_results` with the window unexhausted: the crawl was seeing roughly the newest
-    # quarter of the week, so the survivor cap was picking the best 150 of the newest 366
-    # rather than of the week. Looking wider is nearly free -- Stage 1 is gpt-5-nano at
-    # $0.05/M in, and `triage_max_survivors` still holds Stage 2 (and Semantic Scholar)
-    # volume flat. Watch `stop_reason` in the `arxiv date scan` line: anything other than
-    # `window_start` means this is still too low.
-    triage_max_per_category: int = 500
-    # Pause between per-category arXiv crawls so the weekly triage does not trip arXiv's
-    # rate limit (ARX-16). The arxiv.Client keeps its own per-page delay on top.
-    arxiv_crawl_pause_seconds: int = 3
+    # Cap on papers taken from one week's crawl. A runaway bound, not a tuning knob: a
+    # normal week is about 3700 across the four categories, and the crawl is meant to stop
+    # at the window start (`stop_reason=window_start` on the `arxiv date scan` line).
+    # Anything else means the week was truncated. The scan itself may read 3x this many
+    # results, which is what lets a backfill page past newer weeks to reach an old one.
+    triage_max_results: int = 8000
+    # Results per arXiv API page. 2000 is arXiv's maximum and what makes a week two or
+    # three requests instead of forty; the client caps it per search at what is needed.
+    arxiv_crawl_page_size: int = 2000
+    # A crawl that 429s through its whole in-run backoff triages what it has and schedules
+    # one re-run this long after, resuming at the failed page. arXiv says its 429 is server
+    # capacity, so later is the only remedy. The re-run stops at its first refusal.
+    triage_rerun_delay_seconds: int = 3600
+    # Sent as User-Agent on every arXiv request when set, e.g.
+    # "Arxivian/1.0 (+https://example.org)". Empty keeps the arxiv library's own.
+    arxiv_user_agent: str = ""
+    # How often to look for a due probe after an arXiv 403 (`clients/arxiv_block.py`).
+    # The task is a Redis read unless a probe is due, and then it is one request.
+    arxiv_probe_schedule_cron: str = "47 * * * *"
+    # Minimum gap between any two arXiv API requests from one process. arXiv asks for 3s;
+    # 3s is what was being rate-limited, and the extra costs ~40s over a full crawl.
+    arxiv_page_delay_seconds: float = 5.0
+    # On a 429/503 a date-filtered crawl waits `Retry-After` when arXiv sends one, else
+    # backoff * 2^n, each wait held under the max, at most max_retries times per crawl:
+    # 30 + 60 + 120 + 240 = 450s with the defaults. Then it resumes at the failed page.
+    arxiv_rate_limit_max_retries: int = 4
+    arxiv_rate_limit_backoff_seconds: float = 30.0
+    arxiv_rate_limit_backoff_max_seconds: float = 300.0
+    # Wall-clock budget for the whole crawl phase of triage.
+    # No backoff starts if it would end past this and no page is read after it, which
+    # is what keeps a rate-limited crawl from eating the classification phase's share of
+    # `triage_task_timeout`. The task clamps it to half that timeout.
+    triage_crawl_budget_seconds: int = 1500
     # Stage 1 classification calls run concurrently, not one after another. Sequential
     # batches put 4x100 candidates at ~33s per batch past celery_task_timeout, and the
     # SIGKILL discarded the whole run (ARX-67). Keep this modest: the cap exists to stay

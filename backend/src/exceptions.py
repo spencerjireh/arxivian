@@ -210,6 +210,14 @@ class ArxivAPIError(ExternalServiceError):
         super().__init__("arXiv", message, error_code="ARXIV_API_ERROR", details=details)
 
 
+class ArxivBlockedError(ArxivAPIError):
+    """arXiv answered 403, or a 403 is on record and no request was sent.
+
+    arXiv's terms treat requests that continue after a 403 as an attack, so this is never
+    retried. See `src/clients/arxiv_block.py` for the shared record and its probe schedule.
+    """
+
+
 class PaperMetadataUnavailableError(ExternalServiceError):
     """arXiv could not supply a paper's metadata in time for a read (503, retryable)."""
 

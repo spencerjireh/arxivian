@@ -3,30 +3,137 @@
 import asyncio
 import logging
 import re
+import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import arxiv
 import httpx
+import requests
 from tenacity import (
     before_sleep_log,
     retry,
-    retry_if_exception_type,
+    retry_if_exception,
     stop_after_attempt,
     wait_exponential,
 )
 
-from src.exceptions import ArxivAPIError
+from src.exceptions import ArxivAPIError, ArxivBlockedError
 from src.utils.logger import get_logger
+
+if TYPE_CHECKING:
+    from src.clients.arxiv_block import ArxivBlockGate
 
 log = get_logger(__name__)
 _tenacity_logger = logging.getLogger(__name__)
 
-# Safety cap on total papers scanned during date-filtered searches. The window itself is
-# the intended stop (see `window_start` in `_execute_date_filtered_search_sync`); this only
-# bounds a runaway. Raised from 500 with ARX-70's wider triage crawl, so that the cap on
-# results, not the scan budget, is what a caller tunes.
+# Default safety cap on total papers scanned during a date-filtered search. The window
+# itself is the intended stop (see `window_start` in `_execute_date_filtered_search_sync`);
+# this only bounds a runaway. A caller that knows its window is larger passes `scan_limit`
+# to `search_papers`, as the weekly triage crawl does.
 _DATE_FILTER_SCAN_LIMIT = 1500
+
+# arXiv's "you are blocked". Never retried: the API terms treat requests that continue
+# after a 403 as an attack. Recorded in `ArxivBlockGate` so nothing else sends either.
+_BLOCKED_STATUS = 403
+
+# Statuses arXiv uses to say "slow down". Anything else is an ordinary failure.
+_RATE_LIMIT_STATUSES = frozenset({429, 503})
+# Consecutive immediate retries of one page for failures that are not rate limiting (a
+# dropped connection, an unexpectedly empty page, a 5xx). `arxiv.Client` still spaces them
+# by its page delay. This replaces the library's own `num_retries`, which is off -- see
+# `ArxivClient.__init__`.
+_TRANSIENT_PAGE_RETRIES = 3
+_TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (
+    arxiv.HTTPError,
+    arxiv.UnexpectedEmptyPageError,
+    requests.exceptions.ConnectionError,
+)
+
+
+def _is_blocked(exc: BaseException) -> bool:
+    return isinstance(exc, arxiv.HTTPError) and exc.status == _BLOCKED_STATUS
+
+
+def _retryable_search_error(exc: BaseException) -> bool:
+    """tenacity predicate for the non-crawl search path: transient failures, never a 403."""
+    return not _is_blocked(exc) and isinstance(
+        exc,
+        (
+            arxiv.HTTPError,
+            arxiv.UnexpectedEmptyPageError,
+            requests.exceptions.ConnectionError,
+            ConnectionError,
+            TimeoutError,
+        ),
+    )
+
+
+def _retryable_pdf_error(exc: BaseException) -> bool:
+    """tenacity predicate for PDF downloads: the same errors as before, minus a 403."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code != _BLOCKED_STATUS
+    return isinstance(exc, (httpx.TimeoutException, httpx.ConnectError))
+
+
+class _ArxivSession(requests.Session):
+    """requests session that identifies this app to arXiv.
+
+    `arxiv.Client` passes its own `user-agent` header on every call, which beats a session
+    default, so the header is replaced per request instead.
+    """
+
+    def __init__(self, user_agent: str = ""):
+        super().__init__()
+        self.user_agent = user_agent
+
+    def request(self, method: Any, url: Any, *args: Any, **kwargs: Any) -> requests.Response:
+        if self.user_agent:
+            headers = {
+                k: v for k, v in (kwargs.get("headers") or {}).items() if k.lower() != "user-agent"
+            }
+            headers["User-Agent"] = self.user_agent
+            kwargs["headers"] = headers
+        return super().request(method, url, *args, **kwargs)
+
+
+class _PagedClient(arxiv.Client):
+    """`arxiv.Client` that never asks for a bigger page than the search can use.
+
+    The library requests `page_size` results per page whatever the search's `max_results`,
+    so one client cannot serve both a 2000-per-page crawl and a one-paper lookup. Capping
+    the page at what is left of `max_results` lets the crawl page size be large without
+    every small search downloading 2000 entries.
+    """
+
+    def _format_url(self, search: arxiv.Search, start: int, page_size: int) -> str:
+        if search.max_results:
+            page_size = max(1, min(page_size, search.max_results - start))
+        return super()._format_url(search, start, page_size)
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Seconds to wait from a `Retry-After` header, or None when absent or unreadable.
+
+    The header is either delta-seconds or an HTTP-date (RFC 9110); a date in the past is 0.
+    """
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
 class ArxivPaper:
@@ -43,30 +150,144 @@ class ArxivPaper:
         self.updated_date = entry.updated
 
 
+class ArxivCrawlInterruptedError(ArxivAPIError):
+    """A date-filtered crawl gave up part-way; carries what it had fetched.
+
+    `papers` are the in-window papers from the pages that did arrive and `next_offset` is
+    the result index the failed page started at, so a caller can keep the former and resume
+    from the latter (`search_papers(start_offset=...)`) rather than re-request pages arXiv
+    already served.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        details: dict[str, Any] | None,
+        papers: list[ArxivPaper],
+        next_offset: int,
+        reason: str = "not_retryable",
+    ):
+        super().__init__(message=message, details=details)
+        self.papers = papers
+        self.next_offset = next_offset
+        # Why it stopped: `blocked` (403), `rate_limit_retries_spent`, `deadline`,
+        # `transient_retries_spent` or `not_retryable`.
+        self.reason = reason
+
+
+class _CrawlDeadlineReached(Exception):
+    """Raised between pages by the sync scan once the caller's deadline has passed."""
+
+
+@dataclass
+class _DateScan:
+    """Progress of one date-filtered crawl, shared across its retried segments."""
+
+    start_offset: int = 0
+    scanned: int = 0
+    matched: list[ArxivPaper] = field(default_factory=list)
+
+    @property
+    def offset(self) -> int:
+        return self.start_offset + self.scanned
+
+
 class ArxivClient:
     """Client for interacting with arXiv API."""
 
-    def __init__(self, rate_limit_delay: float = 3.0):
+    def __init__(
+        self,
+        rate_limit_delay: float = 3.0,
+        page_delay_seconds: float = 3.0,
+        rate_limit_max_retries: int = 4,
+        rate_limit_backoff_seconds: float = 30.0,
+        rate_limit_backoff_max_seconds: float = 300.0,
+        page_size: int = 100,
+        user_agent: str = "",
+        block_gate: "ArxivBlockGate | None" = None,
+    ):
         """
         Initialize arXiv client.
 
         Args:
-            rate_limit_delay: Seconds to wait between requests (arXiv guideline: 3s)
+            rate_limit_delay: Seconds to wait between results in `get_papers_by_ids`
+            page_delay_seconds: Minimum gap between any two API requests (arXiv asks for 3s)
+            rate_limit_max_retries: Backoffs allowed per date-filtered crawl on a 429/503
+            rate_limit_backoff_seconds: First backoff; doubles on each further one
+            rate_limit_backoff_max_seconds: Ceiling on one backoff, `Retry-After` included
+            page_size: Results per API page (arXiv allows up to 2000); capped per search
+                at what the search can still use
+            user_agent: Sent as `User-Agent` on every API and PDF request when non-empty
+            block_gate: Shared 403 record. With one, no request is sent while a block is
+                on record and a 403 is written to it; without one (tests) nothing is gated
         """
+        self.block_gate = block_gate
+        self.user_agent = user_agent
         self.rate_limit_delay = rate_limit_delay
-        self.client = arxiv.Client()
+        self.rate_limit_max_retries = rate_limit_max_retries
+        self.rate_limit_backoff_seconds = rate_limit_backoff_seconds
+        self.rate_limit_backoff_max_seconds = rate_limit_backoff_max_seconds
+        # num_retries=0: the library retries any failure, a 429 included, after only its
+        # page delay, so a rate-limited page was re-requested three more times within ~10s
+        # and then abandoned. Retrying is done here instead, where a 429 can be told apart
+        # and waited out (`_execute_date_filtered_search`, tenacity on `_execute_search`).
+        self.client = _PagedClient(
+            page_size=page_size, delay_seconds=page_delay_seconds, num_retries=0
+        )
+        self.client._session = _ArxivSession(user_agent)
+        # arxiv.HTTPError carries only the status, so the header is read off the response.
+        self._retry_after: float | None = None
+        self.client._session.hooks["response"].append(self._record_retry_after)
+
+    def _record_retry_after(self, response: Any, *args: Any, **kwargs: Any) -> None:
+        """requests response hook: remember `Retry-After` from a rate-limited response."""
+        if response.status_code in _RATE_LIMIT_STATUSES:
+            self._retry_after = parse_retry_after(response.headers.get("Retry-After"))
+
+    async def _check_gate(self) -> None:
+        """Raise ArxivBlockedError instead of sending while a 403 is on record."""
+        if self.block_gate is not None:
+            await self.block_gate.check()
+
+    async def _record_block(self) -> None:
+        if self.block_gate is not None:
+            await self.block_gate.record_403()
+
+    def _probe_sync(self) -> None:
+        # One result of one category: the cheapest request the search API answers.
+        search = arxiv.Search(query="cat:cs.LG", max_results=1)
+        next(iter(self.client.results(search)), None)
+
+    async def probe(self) -> str:
+        """Send exactly one request, ignoring the block record, and say how arXiv answered:
+        `ok`, `blocked` (403) or `inconclusive` (anything else). Never retried. The caller
+        must hold the probe claim (`ArxivBlockGate.claim_probe`)."""
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(None, self._probe_sync)
+        except Exception as e:
+            outcome = "blocked" if _is_blocked(e) else "inconclusive"
+            log.warning("arxiv probe", outcome=outcome, error=str(e))
+            return outcome
+        log.info("arxiv probe", outcome="ok")
+        return "ok"
+
+    def _rate_limit_wait(self, attempt: int) -> float:
+        """Seconds to back off before retry number `attempt` (0-based) of a 429/503.
+
+        arXiv's `Retry-After` wins when present; otherwise exponential from the base. Both
+        are held under the ceiling so the worst case stays computable.
+        """
+        if self._retry_after is not None:
+            wait = self._retry_after
+        else:
+            wait = self.rate_limit_backoff_seconds * (2**attempt)
+        return min(wait, self.rate_limit_backoff_max_seconds)
 
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
-        retry=retry_if_exception_type(
-            (
-                arxiv.HTTPError,
-                arxiv.UnexpectedEmptyPageError,
-                ConnectionError,
-                TimeoutError,
-            )
-        ),
+        retry=retry_if_exception(_retryable_search_error),
         before_sleep=before_sleep_log(_tenacity_logger, logging.WARNING),
         reraise=True,
     )
@@ -102,10 +323,17 @@ class ArxivClient:
         Raises:
             ArxivAPIError: If search fails after all retries
         """
+        await self._check_gate()
         loop = asyncio.get_running_loop()
         try:
             return await loop.run_in_executor(None, self._execute_search_sync, search)
         except Exception as e:
+            if _is_blocked(e):
+                await self._record_block()
+                raise ArxivBlockedError(
+                    message="arXiv answered 403; not retried",
+                    details={"query": str(search.query), "reason": "blocked"},
+                ) from e
             raise ArxivAPIError(
                 message=f"arXiv search failed after retries: {e!s}",
                 details={"query": str(search.query), "error_type": type(e).__name__},
@@ -117,11 +345,15 @@ class ArxivClient:
         max_results: int,
         start_dt: datetime | None,
         end_dt: datetime | None,
-    ) -> list[ArxivPaper]:
-        """Lazily iterate date-sorted results, stopping once past the date window.
+        scan: _DateScan,
+        deadline: float | None = None,
+    ) -> str:
+        """Lazily iterate date-sorted results from `scan.offset`, stopping past the window.
 
-        Uses three stop conditions, logged as ``stop_reason`` so crawl coverage is
-        measurable (ARX-70):
+        Progress is written into `scan` as it goes, so when a page request raises the
+        caller still holds every page before it and can resume at `scan.offset`. Returns
+        the ``stop_reason``, one of three, which is what makes crawl coverage measurable
+        (ARX-70):
         1. ``max_results`` -- collected enough matching papers, but we were still inside
            the window, so more in-window papers exist that we never saw.
         2. ``window_start`` -- current paper's date is before ``start_dt`` (early
@@ -130,16 +362,20 @@ class ArxivClient:
         3. ``scan_exhausted`` -- ``search.max_results`` library-level scan cap ran out
            before reaching the window start; also a partial view, of unknown extent.
 
-        No tenacity decorator -- ``arxiv.Client`` has built-in per-page retries.
+        No retry here: one call is one uninterrupted run of pages. Past `deadline` it stops
+        at the next page boundary, so a slow arXiv (a page can take 40s to answer) cannot
+        carry one crawl far beyond its budget.
         """
-        matched: list[ArxivPaper] = []
-        scanned = 0
-        # Which of the three exits fires is the whole coverage question (ARX-70), so it is
-        # recorded rather than inferred. Defaults to the exhausted-iterator case, which is
-        # the one with no explicit break.
-        stop_reason = "scan_exhausted"
-        for result in self.client.results(search):
-            scanned += 1
+        page_size = self.client.page_size
+        for result in self.client.results(search, offset=scan.offset):
+            if (
+                deadline is not None
+                and scan.scanned
+                and scan.offset % page_size == 0
+                and time.monotonic() >= deadline
+            ):
+                raise _CrawlDeadlineReached(f"crawl deadline reached at offset {scan.offset}")
+            scan.scanned += 1
             paper = ArxivPaper(result)
             # Early termination: if the paper is older than the start date,
             # all subsequent papers will be older too (descending sort).
@@ -153,31 +389,18 @@ class ArxivClient:
                     paper_date=str(paper.published_date.date()),
                     start_date=str(start_dt.date()),
                 )
-                stop_reason = "window_start"
-                break
+                return "window_start"
             if self._paper_in_date_range(paper, start_dt, end_dt):
-                matched.append(paper)
+                scan.matched.append(paper)
                 log.debug(
                     "arxiv paper found",
                     arxiv_id=paper.arxiv_id,
                     title=paper.title[:60],
                 )
-                if len(matched) >= max_results:
-                    stop_reason = "max_results"
-                    break
-        # `window_start` is the only outcome that proves the whole window was seen. For
-        # `scan_exhausted`, compare `scanned` with `scan_cap`: short of it means arXiv had
-        # nothing more, at it means we were truncated. `scanned` doubles as the cost signal,
-        # since arxiv.Client pages at 100 with a 3s delay between pages.
-        log.info(
-            "arxiv date scan",
-            scanned=scanned,
-            matched=len(matched),
-            max_results=max_results,
-            scan_cap=search.max_results,
-            stop_reason=stop_reason,
-        )
-        return matched
+                if len(scan.matched) >= max_results:
+                    return "max_results"
+        # The exhausted-iterator case, the one exit with no explicit stop.
+        return "scan_exhausted"
 
     async def _execute_date_filtered_search(
         self,
@@ -185,23 +408,129 @@ class ArxivClient:
         max_results: int,
         start_dt: datetime | None,
         end_dt: datetime | None,
+        start_offset: int = 0,
+        deadline: float | None = None,
+        rate_limit_max_retries: int | None = None,
     ) -> list[ArxivPaper]:
-        """Async wrapper for lazy date-filtered search."""
+        """Run the date-filtered scan, waiting out rate limits and resuming where it stopped.
+
+        A 429/503 is backed off (`_rate_limit_wait`) at most `rate_limit_max_retries` times
+        per call -- per crawl, not per page, so the worst case is a fixed sum. Other
+        transient failures get `_TRANSIENT_PAGE_RETRIES` immediate retries per page. Each
+        retry resumes at the failed page; pages already fetched are never re-requested.
+        A 403 is neither: it is recorded as a block and the scan stops on that request.
+
+        The waits are `asyncio.sleep` on the caller's loop rather than `time.sleep` in the
+        executor thread, so cancelling the task stops them.
+
+        Args:
+            start_offset: Result index to start from, to resume an interrupted crawl.
+            deadline: `time.monotonic()` value bounding the crawl: no backoff runs if it
+                would end past it, and no further page is read after it.
+
+        Raises:
+            ArxivCrawlInterruptedError: retries or the deadline ran out, or the failure is
+                not retryable. Carries the papers fetched so far and the resume offset.
+        """
         loop = asyncio.get_running_loop()
-        try:
-            return await loop.run_in_executor(
-                None,
-                self._execute_date_filtered_search_sync,
-                search,
-                max_results,
-                start_dt,
-                end_dt,
-            )
-        except Exception as e:
-            raise ArxivAPIError(
-                message=f"arXiv date-filtered search failed: {e!s}",
-                details={"query": str(search.query), "error_type": type(e).__name__},
-            ) from e
+        scan = _DateScan(start_offset=start_offset)
+        max_rate_limit_retries = (
+            self.rate_limit_max_retries
+            if rate_limit_max_retries is None
+            else rate_limit_max_retries
+        )
+        rate_limit_retries = 0
+        transient_retries = 0
+        while True:
+            scanned_before = scan.scanned
+            self._retry_after = None
+            try:
+                stop_reason = await loop.run_in_executor(
+                    None,
+                    self._execute_date_filtered_search_sync,
+                    search,
+                    max_results,
+                    start_dt,
+                    end_dt,
+                    scan,
+                    deadline,
+                )
+                break
+            except Exception as e:
+                if scan.scanned > scanned_before:
+                    transient_retries = 0
+                status = e.status if isinstance(e, arxiv.HTTPError) else None
+                wait: float | None = None
+                gave_up = "not_retryable"
+                if isinstance(e, _CrawlDeadlineReached):
+                    gave_up = "deadline"
+                elif status == _BLOCKED_STATUS:
+                    gave_up = "blocked"
+                    await self._record_block()
+                elif status in _RATE_LIMIT_STATUSES:
+                    gave_up = "rate_limit_retries_spent"
+                    if rate_limit_retries < max_rate_limit_retries:
+                        wait = self._rate_limit_wait(rate_limit_retries)
+                        rate_limit_retries += 1
+                elif isinstance(e, _TRANSIENT_ERRORS):
+                    gave_up = "transient_retries_spent"
+                    if transient_retries < _TRANSIENT_PAGE_RETRIES:
+                        transient_retries += 1
+                        wait = 0.0
+                if wait is not None and deadline is not None and time.monotonic() + wait > deadline:
+                    wait = None
+                    gave_up = "deadline"
+                if wait is None:
+                    log.warning(
+                        "arxiv date scan interrupted",
+                        reason=gave_up,
+                        status=status,
+                        offset=scan.offset,
+                        scanned=scan.scanned,
+                        matched=len(scan.matched),
+                        rate_limit_retries=rate_limit_retries,
+                        error=str(e),
+                    )
+                    raise ArxivCrawlInterruptedError(
+                        message=f"arXiv date-filtered search failed: {e!s}",
+                        details={
+                            "query": str(search.query),
+                            "error_type": type(e).__name__,
+                            "status": status,
+                            "reason": gave_up,
+                            "next_offset": scan.offset,
+                        },
+                        papers=scan.matched,
+                        next_offset=scan.offset,
+                        reason=gave_up,
+                    ) from e
+                log.warning(
+                    "arxiv page retry",
+                    status=status,
+                    offset=scan.offset,
+                    wait_seconds=wait,
+                    retry_after=self._retry_after,
+                    rate_limit_retry=rate_limit_retries,
+                    transient_retry=transient_retries,
+                    error_type=type(e).__name__,
+                )
+                await asyncio.sleep(wait)
+
+        # `window_start` is the only outcome that proves the whole window was seen. For
+        # `scan_exhausted`, compare `scanned` with `scan_cap`: short of it means arXiv had
+        # nothing more, at it means we were truncated. `scanned` doubles as the cost signal,
+        # since arxiv.Client pages at 100 with its page delay between pages.
+        log.info(
+            "arxiv date scan",
+            scanned=scan.scanned,
+            matched=len(scan.matched),
+            max_results=max_results,
+            scan_cap=search.max_results,
+            start_offset=start_offset,
+            rate_limit_retries=rate_limit_retries,
+            stop_reason=stop_reason,
+        )
+        return scan.matched
 
     # Matches bare submittedDate:YYYY-MM-DD or submittedDate:YYYYMMDD in a query.
     # Does NOT match the valid range form submittedDate:[... TO ...].
@@ -281,6 +610,11 @@ class ArxivClient:
         categories: list[str] | None = None,
         start_date: str | None = None,
         end_date: str | None = None,
+        start_offset: int = 0,
+        deadline: float | None = None,
+        scan_limit: int | None = None,
+        rate_limit_max_retries: int | None = None,
+        probe: bool = False,
     ) -> list[ArxivPaper]:
         """
         Search arXiv for papers matching criteria.
@@ -296,10 +630,26 @@ class ArxivClient:
             categories: Optional list of arXiv categories to filter by
             start_date: Optional start date (YYYY-MM-DD)
             end_date: Optional end date (YYYY-MM-DD)
+            start_offset: Date-filtered only. Result index to resume an interrupted crawl
+                from (`ArxivCrawlInterruptedError.next_offset`)
+            deadline: Date-filtered only. `time.monotonic()` value past which no
+                rate-limit backoff may run and no further page is read
+            scan_limit: Date-filtered only. Absolute cap on results scanned, replacing
+                the default (3x `max_results`, at most 1500)
+            rate_limit_max_retries: Date-filtered only. Overrides the client's backoff
+                count for this crawl; 0 stops at the first 429/503
+            probe: Date-filtered only. Send although a block is on record; the caller
+                must hold the probe claim (`ArxivBlockGate.claim_probe`)
 
         Returns:
             List of ArxivPaper objects
+
+        Raises:
+            ArxivCrawlInterruptedError: a date-filtered crawl gave up part-way
+            ArxivBlockedError: a 403 is on record, so nothing was sent
         """
+        if not probe:
+            await self._check_gate()
         has_date_filter = bool(start_date or end_date)
 
         # Parse date strings once for client-side filtering (must be tz-aware
@@ -325,7 +675,11 @@ class ArxivClient:
             # Lazy iteration: sort by date descending, scan up to the limit,
             # stop early once past the target window. The scan cap scales with the
             # request so a small crawl does not page through 500 results (ARX-16).
-            fetch_count = min(_DATE_FILTER_SCAN_LIMIT, max(max_results * 3, 1))
+            # The library counts the cap from index 0, so a resumed crawl adds its offset.
+            if scan_limit is not None:
+                fetch_count = scan_limit
+            else:
+                fetch_count = min(_DATE_FILTER_SCAN_LIMIT, max(max_results * 3, 1) + start_offset)
             sort_by = arxiv.SortCriterion.SubmittedDate
             sort_order = arxiv.SortOrder.Descending
         else:
@@ -354,6 +708,9 @@ class ArxivClient:
                 max_results,
                 start_dt,
                 end_dt,
+                start_offset=start_offset,
+                deadline=deadline,
+                rate_limit_max_retries=rate_limit_max_retries,
             )
         else:
             raw_results = await self._execute_search(search)
@@ -383,6 +740,7 @@ class ArxivClient:
         Raises:
             ArxivAPIError: If download fails after retries
         """
+        await self._check_gate()
         Path(save_path).parent.mkdir(parents=True, exist_ok=True)
 
         log.debug("downloading pdf", url=pdf_url)
@@ -391,14 +749,15 @@ class ArxivClient:
         @retry(
             stop=stop_after_attempt(3),
             wait=wait_exponential(multiplier=1, min=2, max=10),
-            retry=retry_if_exception_type(
-                (httpx.HTTPStatusError, httpx.TimeoutException, httpx.ConnectError)
-            ),
+            # A 403 here is not recorded as a block (it can be about one file), but it is
+            # not asked for again either.
+            retry=retry_if_exception(_retryable_pdf_error),
             before_sleep=before_sleep_log(_tenacity_logger, logging.WARNING),
             reraise=True,
         )
         async def _download_with_retry() -> bytes:
-            async with httpx.AsyncClient(timeout=60.0) as client:
+            headers = {"User-Agent": self.user_agent} if self.user_agent else None
+            async with httpx.AsyncClient(timeout=60.0, headers=headers) as client:
                 response = await client.get(pdf_url, follow_redirects=True)
                 response.raise_for_status()
                 return response.content
