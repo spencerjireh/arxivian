@@ -36,67 +36,90 @@ def triage_settings():
     """Settings stub for the triage task."""
     return SimpleNamespace(
         triage_categories=["cs.LG"],
-        triage_lookback_days=7,
-        triage_max_per_category=100,
-        arxiv_crawl_pause_seconds=0,
+        triage_max_results=100,
+        triage_rerun_delay_seconds=3600,
         triage_crawl_budget_seconds=1500,
         triage_batch_concurrency=4,
         triage_max_survivors=150,
     )
 
 
-class _Attempts(list):
-    """Per-call crawl outcomes for one category: first attempt, then the retry."""
+def _interrupted(papers, next_offset, reason="rate_limit_retries_spent"):
+    from src.clients.arxiv_client import ArxivCrawlInterruptedError
+
+    return ArxivCrawlInterruptedError(
+        message=f"arXiv date-filtered search failed: {reason}",
+        details={},
+        papers=papers,
+        next_offset=next_offset,
+        reason=reason,
+    )
 
 
-def _run_triage(crawl_by_category, batch_results, triage_settings):
-    """Invoke triage_new_papers_task with mocked crawl + LLM + Stage 2 enqueue.
+def _mock_gate(block=None):
+    """ArxivBlockGate stand-in; `block` is what `claim_probe` hands back."""
+    gate = Mock()
+    for name in ("set_pending_week", "probe_refused", "probe_inconclusive", "clear"):
+        setattr(gate, name, AsyncMock())
+    gate.claim_probe = AsyncMock(return_value=block)
+    return gate
+
+
+def _run_triage(crawl, batch_results, triage_settings, task_kwargs=None, probe_block=None):
+    """Invoke triage with mocked crawl + LLM + Stage 2 enqueue.
 
     Args:
-        crawl_by_category: dict category -> list of ArxivPaper-like objects.
+        crawl: what the one combined crawl returns: a list of ArxivPaper-like objects, an
+            Exception to raise, or a dict whose values are concatenated (the papers of
+            several categories, as the combined query returns them).
         batch_results: list of TriageBatchResult (or Exception) returned per batch call.
+        task_kwargs: kwargs for `triage_new_papers_task` (week, start_offset, rerun).
+        probe_block: when given, run `arxiv_block_probe_task` instead, with this record
+            as the claimed probe (None-like records are passed via `_mock_gate`).
 
     Returns:
         (result_dict, mock_apply_async, mock_generate_structured).
     """
-    from src.tasks.triage_tasks import triage_new_papers_task
+    from src.tasks.triage_tasks import arxiv_block_probe_task, triage_new_papers_task
 
-    async def _search(query, categories, max_results, start_date, end_date, **_resume):
-        # An Exception value means "this category fails", mirroring how `batch_results`
-        # already lets a classification batch fail. A `_Attempts` value plays out one
-        # outcome per call, for the end-of-run retry.
-        found = crawl_by_category.get(categories[0], [])
-        if isinstance(found, _Attempts):
-            found = found.pop(0) if len(found) > 1 else found[0]
-        if isinstance(found, Exception):
-            raise found
-        return found
+    async def _search(**_kwargs):
+        if isinstance(crawl, Exception):
+            raise crawl
+        if isinstance(crawl, dict):
+            return [paper for papers in crawl.values() for paper in papers]
+        return crawl
 
     mock_arxiv = Mock()
     mock_arxiv.search_papers = AsyncMock(side_effect=_search)
+    mock_arxiv.probe = AsyncMock(return_value="ok")
 
     mock_generate = AsyncMock(side_effect=batch_results)
     mock_llm = Mock()
     mock_llm.generate_structured = mock_generate
 
     mock_apply_async = Mock(return_value=Mock(id="stage2-id"))
+    gate = probe_block if isinstance(probe_block, Mock) else _mock_gate(probe_block)
 
     with (
         patch("src.tasks.triage_tasks.get_arxiv_client", return_value=mock_arxiv),
+        patch("src.tasks.triage_tasks.get_arxiv_block_gate", return_value=gate),
         patch("src.tasks.triage_tasks.get_triage_llm_client", return_value=mock_llm),
         patch("src.tasks.triage_tasks.get_settings", return_value=triage_settings),
         patch("src.tasks.triage_tasks.score_paper_task") as mock_score_task,
+        patch.object(triage_new_papers_task, "apply_async") as rerun_apply_async,
     ):
         mock_score_task.apply_async = mock_apply_async
-        result = triage_new_papers_task()
+        if probe_block is not None:
+            result = arxiv_block_probe_task()
+        else:
+            result = triage_new_papers_task(**(task_kwargs or {}))
 
-    # Exposed for tests that assert on how the crawl was called.
+    # Exposed for tests that assert on how the crawl, the gate and the re-run were used.
     _run_triage.search = mock_arxiv.search_papers
+    _run_triage.arxiv = mock_arxiv
+    _run_triage.gate = gate
+    _run_triage.rerun = rerun_apply_async
     return result, mock_apply_async, mock_generate
-
-
-def _crawled_categories() -> list[str]:
-    return [call.kwargs["categories"][0] for call in _run_triage.search.await_args_list]
 
 
 class TestTriageNewPapersTask:
@@ -131,7 +154,7 @@ class TestTriageNewPapersTask:
         id1 = apply_async1.call_args.kwargs["task_id"]
         id2 = apply_async2.call_args.kwargs["task_id"]
         assert len(id1) == 32
-        assert id1 == id2  # same date + category + arxiv_id -> same id
+        assert id1 == id2  # same week + arxiv_id -> same id
 
     def test_staggered_countdown(self, triage_settings):
         papers = [_paper("2401.001"), _paper("2401.002")]
@@ -328,186 +351,111 @@ class TestTriageMissingVerdicts:
         assert result["survivors"] == 20
 
 
-class TestCrawlCategoryIsolation:
-    """One category must not take the run with it.
+class TestTriageWeek:
+    """Which Monday-to-Sunday week a run triages."""
 
-    On 2026-10-26 arXiv answered 429 on page 5 of cs.LG, the first of four configured
-    categories. The crawl call was unguarded, so the exception left `_run` and the entire
-    week went unscored -- cs.CL, cs.CV and cs.AI were never attempted.
+    @pytest.mark.parametrize(
+        ("today", "expected"),
+        [
+            ("2026-12-08", "2026-11-30"),  # the scheduled Tuesday: ended two days earlier
+            ("2026-12-07", "2026-11-30"),  # a Monday run by hand: the week that just ended
+            ("2026-12-06", "2026-11-23"),  # a Sunday: its own week is not over yet
+            ("2026-12-13", "2026-11-30"),
+            ("2026-12-14", "2026-12-07"),
+        ],
+    )
+    def test_default_is_the_last_week_that_has_ended(self, today, expected):
+        from datetime import date
+
+        from src.tasks.triage_tasks import default_week_start
+
+        assert default_week_start(date.fromisoformat(today)).isoformat() == expected
+
+    def test_the_crawl_window_is_monday_to_sunday(self, triage_settings):
+        _run_triage([], [], triage_settings, task_kwargs={"week": "2026-11-23"})
+
+        kwargs = _run_triage.search.await_args.kwargs
+        assert kwargs["start_date"] == "2026-11-23"
+        assert kwargs["end_date"] == "2026-11-29"
+
+    def test_a_week_must_start_on_a_monday(self, triage_settings):
+        with pytest.raises(ValueError, match="Monday"):
+            _run_triage([], [], triage_settings, task_kwargs={"week": "2026-11-24"})
+
+    def test_a_week_that_has_not_ended_is_refused(self):
+        from datetime import date
+
+        from src.tasks.triage_tasks import resolve_week
+
+        with pytest.raises(ValueError, match="not ended"):
+            resolve_week("2026-12-07", date(2026, 12, 8))
+        # The day after its Sunday is the first day it may run.
+        assert resolve_week("2026-11-30", date(2026, 12, 7)).isoformat() == "2026-11-30"
+
+    def test_task_ids_follow_the_week_not_the_run(self, triage_settings):
+        """A re-run or a backfill of one week must produce the same Stage 2 id."""
+        from src.tasks.triage_tasks import _triage_task_id
+
+        assert _triage_task_id("2026-11-23", "2401.001") == _triage_task_id(
+            "2026-11-23", "2401.001"
+        )
+        assert _triage_task_id("2026-11-23", "2401.001") != _triage_task_id(
+            "2026-11-30", "2401.001"
+        )
+
+
+class TestCombinedCrawl:
+    """The week is one query over every category, not one scan per category.
+
+    Measured on production: per-category scans capped at 500 took 20-30 requests and
+    returned about half the week; one combined query returned all of it in 2-3.
     """
 
-    def test_a_failing_category_is_skipped_and_the_rest_proceed(self, triage_settings):
+    def test_one_call_carries_every_category(self, triage_settings):
+        triage_settings.triage_categories = ["cs.LG", "cs.CL", "cs.CV"]
+
+        _run_triage([], [], triage_settings)
+
+        assert _run_triage.search.await_count == 1
+        kwargs = _run_triage.search.await_args.kwargs
+        assert kwargs["categories"] == ["cs.LG", "cs.CL", "cs.CV"]
+        assert kwargs["query"] == ""
+        assert kwargs["max_results"] == 100
+        assert kwargs["scan_limit"] == 300
+        assert kwargs["start_offset"] == 0
+        assert kwargs["rate_limit_max_retries"] is None
+        assert kwargs["probe"] is False
+        assert isinstance(kwargs["deadline"], float)
+
+    def test_a_paper_is_filed_under_its_first_wanted_category(self, triage_settings):
         triage_settings.triage_categories = ["cs.LG", "cs.CV"]
-        papers = [_paper("2401.001")]
-        batch = TriageBatchResult(results=[_verdict("2401.001", True)])
+        papers = [
+            _paper("2401.001", categories=["stat.ML", "cs.CV", "cs.LG"]),
+            _paper("2401.002", categories=["cs.LG"]),
+        ]
+        batch = TriageBatchResult(results=[_verdict("2401.001", True), _verdict("2401.002", True)])
 
-        result, apply_async, _ = _run_triage(
-            {"cs.LG": RuntimeError("HTTP 429"), "cs.CV": papers}, [batch], triage_settings
-        )
+        result, _, _ = _run_triage(papers, [batch], triage_settings)
 
-        assert result["status"] == "completed"
-        assert result["failed_categories"] == ["cs.LG"]
-        assert result["crawled"] == 1
-        assert result["survivors"] == 1
-        assert apply_async.call_count == 1
-        # cs.CV was crawled straight after the failure, ahead of cs.LG's end-of-run retry.
-        assert _crawled_categories() == ["cs.LG", "cs.CV", "cs.LG"]
+        by_id = {e["arxiv_id"]: e["category"] for e in result["enqueued"]}
+        assert by_id == {"2401.001": "cs.CV", "2401.002": "cs.LG"}
 
-    def test_every_category_failing_reports_failed_not_empty_success(self, triage_settings):
-        """A total crawl failure must not look like "nothing qualified".
-
-        That ambiguity is how ARX-67 stayed hidden for a week.
-        """
-        triage_settings.triage_categories = ["cs.LG", "cs.CV"]
-
-        result, apply_async, generate = _run_triage(
-            {"cs.LG": RuntimeError("429"), "cs.CV": RuntimeError("429")}, [], triage_settings
-        )
+    def test_an_empty_crawl_reports_failed_not_empty_success(self, triage_settings):
+        """A dead crawl must not look like "nothing qualified" (how ARX-67 stayed hidden)."""
+        result, apply_async, generate = _run_triage([], [], triage_settings)
 
         assert result["status"] == "failed"
-        assert result["failed_categories"] == ["cs.LG", "cs.CV"]
         assert result["crawled"] == 0
-        assert result["survivors"] == 0
-        # No classification spend and no Stage 2 enqueues on a dead crawl.
         assert generate.call_count == 0
         assert apply_async.call_count == 0
 
-    def test_no_failures_reports_an_empty_failed_list(self, triage_settings):
-        papers = [_paper("2401.001")]
-        batch = TriageBatchResult(results=[_verdict("2401.001", True)])
-        result, _, _ = _run_triage({"cs.LG": papers}, [batch], triage_settings)
-        assert result["failed_categories"] == []
-        assert result["status"] == "completed"
+    def test_an_unexpected_crawl_error_reports_failed(self, triage_settings):
+        result, apply_async, _ = _run_triage(RuntimeError("boom"), [], triage_settings)
 
-
-class TestCrawlEndOfRunRetry:
-    """A category that failed gets one more attempt after the others, before any verdict.
-
-    On 2026-11-23 and 2026-11-30 all four categories were answered 429 and the run
-    reported `triage_crawl_empty` within seconds of starting, with no second look.
-    """
-
-    def test_a_failed_category_is_retried_after_the_rest_and_recovers(self, triage_settings):
-        triage_settings.triage_categories = ["cs.LG", "cs.CV"]
-        batch = TriageBatchResult(results=[_verdict("2401.001", True), _verdict("2401.002", True)])
-
-        result, apply_async, _ = _run_triage(
-            {
-                "cs.LG": _Attempts([RuntimeError("HTTP 429"), [_paper("2401.001")]]),
-                "cs.CV": [_paper("2401.002")],
-            },
-            [batch],
-            triage_settings,
-        )
-
-        # The retry comes last, not straight after the failure.
-        assert _crawled_categories() == ["cs.LG", "cs.CV", "cs.LG"]
-        assert result["failed_categories"] == []
-        assert result["status"] == "completed"
-        assert result["crawled"] == 2
-        assert apply_async.call_count == 2
-
-    def test_every_category_failing_first_is_not_an_empty_crawl_if_the_retry_lands(
-        self, triage_settings
-    ):
-        triage_settings.triage_categories = ["cs.LG", "cs.CV"]
-        batch = TriageBatchResult(results=[_verdict("2401.001", True)])
-
-        result, _, _ = _run_triage(
-            {
-                "cs.LG": _Attempts([RuntimeError("429"), [_paper("2401.001")]]),
-                "cs.CV": _Attempts([RuntimeError("429"), RuntimeError("429")]),
-            },
-            [batch],
-            triage_settings,
-        )
-
-        assert result["status"] == "completed"
-        assert result["failed_categories"] == ["cs.CV"]
-        assert result["crawled"] == 1
-
-    def test_the_retry_happens_exactly_once(self, triage_settings):
-        triage_settings.triage_categories = ["cs.LG", "cs.CV"]
-
-        result, _, _ = _run_triage(
-            {"cs.LG": RuntimeError("429"), "cs.CV": RuntimeError("429")}, [], triage_settings
-        )
-
-        assert _crawled_categories() == ["cs.LG", "cs.CV", "cs.LG", "cs.CV"]
         assert result["status"] == "failed"
-
-    def test_pages_fetched_before_the_failure_are_kept_and_the_retry_resumes(self, triage_settings):
-        """An interrupted category still feeds the run, and is not crawled from page 1 again."""
-        from src.clients.arxiv_client import ArxivCrawlInterruptedError
-
-        interrupted = ArxivCrawlInterruptedError(
-            message="arXiv date-filtered search failed: HTTP 429",
-            details={},
-            papers=[_paper("2401.001"), _paper("2401.002")],
-            next_offset=200,
-        )
-        batch = TriageBatchResult(results=[_verdict(f"2401.00{i}", True) for i in (1, 2, 3)])
-
-        result, apply_async, _ = _run_triage(
-            {"cs.LG": _Attempts([interrupted, [_paper("2401.003")]])}, [batch], triage_settings
-        )
-
-        first, retry = _run_triage.search.await_args_list
-        assert first.kwargs["start_offset"] == 0
-        assert first.kwargs["max_results"] == 100
-        assert retry.kwargs["start_offset"] == 200
-        # Two of the 100 are already held.
-        assert retry.kwargs["max_results"] == 98
-        assert result["failed_categories"] == []
-        assert result["crawled"] == 3
-        assert apply_async.call_count == 3
-
-    def test_partial_pages_survive_a_retry_that_fails_too(self, triage_settings):
-        from src.clients.arxiv_client import ArxivCrawlInterruptedError
-
-        def interrupted(papers, next_offset):
-            return ArxivCrawlInterruptedError(
-                message="HTTP 429", details={}, papers=papers, next_offset=next_offset
-            )
-
-        batch = TriageBatchResult(results=[_verdict("2401.001", True), _verdict("2401.002", True)])
-
-        result, apply_async, _ = _run_triage(
-            {
-                "cs.LG": _Attempts(
-                    [interrupted([_paper("2401.001")], 100), interrupted([_paper("2401.002")], 200)]
-                )
-            },
-            [batch],
-            triage_settings,
-        )
-
-        # Still reported as failed -- the category is incomplete -- but not thrown away.
-        assert result["failed_categories"] == ["cs.LG"]
-        assert result["status"] == "completed"
-        assert result["crawled"] == 2
-        assert apply_async.call_count == 2
-
-
-class TestCrawlPacing:
-    def test_categories_are_spaced_by_the_configured_pause(self, triage_settings):
-        triage_settings.triage_categories = ["cs.LG", "cs.CL", "cs.CV"]
-        triage_settings.arxiv_crawl_pause_seconds = 30
-
-        with patch("src.tasks.triage_tasks.asyncio.sleep", AsyncMock()) as sleep:
-            _run_triage({"cs.LG": RuntimeError("429")}, [], triage_settings)
-
-        # Two gaps between three categories, and one more before the single retry.
-        assert [call.args[0] for call in sleep.await_args_list] == [30, 30, 30]
-
-    def test_every_crawl_call_carries_the_same_deadline(self, triage_settings):
-        triage_settings.triage_categories = ["cs.LG", "cs.CV"]
-
-        _run_triage({"cs.LG": RuntimeError("429")}, [], triage_settings)
-
-        deadlines = {call.kwargs["deadline"] for call in _run_triage.search.await_args_list}
-        assert len(deadlines) == 1
-        assert isinstance(deadlines.pop(), float)
+        assert "boom" in result["reason"]
+        assert apply_async.call_count == 0
+        _run_triage.rerun.assert_not_called()
 
     def test_the_crawl_budget_is_clamped_to_half_the_task_timeout(self, triage_settings):
         """A misconfigured budget must not starve classification of the time limit."""
@@ -518,23 +466,217 @@ class TestCrawlPacing:
         triage_settings.triage_crawl_budget_seconds = 10**9
         before = time.monotonic()
 
-        _run_triage({"cs.LG": []}, [], triage_settings)
+        _run_triage([], [], triage_settings)
 
         deadline = _run_triage.search.await_args.kwargs["deadline"]
         assert deadline - before <= triage_tasks._TRIAGE_TIMEOUT // 2 + 5
 
-    def test_a_spent_budget_starts_no_crawl_and_reports_failure(self, triage_settings):
-        triage_settings.triage_categories = ["cs.LG", "cs.CV"]
-        triage_settings.triage_crawl_budget_seconds = 0
 
-        result, _, generate = _run_triage(
-            {"cs.LG": [_paper("2401.001")], "cs.CV": [_paper("2401.002")]}, [], triage_settings
+class TestRerunAfterRateLimit:
+    """A crawl arXiv rate-limited part-way keeps its pages and comes back once, later.
+
+    arXiv staff describe the 429 as server capacity, so nothing on our side prevents it;
+    on 2026-11-23 and -30 the run gave up within seconds and the week was lost.
+    """
+
+    def test_partial_pages_are_triaged_and_one_rerun_is_scheduled(self, triage_settings):
+        batch = TriageBatchResult(results=[_verdict("2401.001", True)])
+
+        result, apply_async, _ = _run_triage(
+            _interrupted([_paper("2401.001")], 2000),
+            [batch],
+            triage_settings,
+            task_kwargs={"week": "2026-11-23"},
         )
 
-        assert _run_triage.search.await_count == 0
+        assert result["status"] == "partial"
+        assert result["crawled"] == 1
+        assert result["rerun_scheduled"] is True
+        assert apply_async.call_count == 1
+        _run_triage.rerun.assert_called_once_with(
+            kwargs={"week": "2026-11-23", "start_offset": 2000, "rerun": True},
+            countdown=3600,
+        )
+
+    def test_a_refusal_on_the_first_page_still_schedules_the_rerun(self, triage_settings):
+        result, apply_async, generate = _run_triage(_interrupted([], 0), [], triage_settings)
+
         assert result["status"] == "failed"
-        assert result["failed_categories"] == ["cs.LG", "cs.CV"]
+        assert result["rerun_scheduled"] is True
         assert generate.call_count == 0
+        assert apply_async.call_count == 0
+        assert _run_triage.rerun.call_args.kwargs["kwargs"]["start_offset"] == 0
+
+    def test_the_rerun_resumes_does_not_back_off_and_never_schedules_another(self, triage_settings):
+        batch = TriageBatchResult(results=[_verdict("2401.002", True)])
+
+        result, _, _ = _run_triage(
+            _interrupted([_paper("2401.002")], 4000),
+            [batch],
+            triage_settings,
+            task_kwargs={"week": "2026-11-23", "start_offset": 2000, "rerun": True},
+        )
+
+        kwargs = _run_triage.search.await_args.kwargs
+        assert kwargs["start_offset"] == 2000
+        assert kwargs["rate_limit_max_retries"] == 0
+        assert result["status"] == "partial"
+        assert result["rerun_scheduled"] is False
+        _run_triage.rerun.assert_not_called()
+
+    def test_a_rerun_with_nothing_left_is_a_success(self, triage_settings):
+        result, _, _ = _run_triage(
+            [],
+            [],
+            triage_settings,
+            task_kwargs={"week": "2026-11-23", "start_offset": 4000, "rerun": True},
+        )
+
+        assert result["status"] == "completed"
+        assert result["crawled"] == 0
+
+    def test_a_complete_crawl_schedules_nothing(self, triage_settings):
+        batch = TriageBatchResult(results=[_verdict("2401.001", True)])
+
+        result, _, _ = _run_triage([_paper("2401.001")], [batch], triage_settings)
+
+        assert result["status"] == "completed"
+        assert result["rerun_scheduled"] is False
+        _run_triage.rerun.assert_not_called()
+
+
+class TestBlockedByArxiv:
+    """A 403 ends the run at once: no classification, no re-run, the week left pending.
+
+    arXiv's terms treat requests that continue after a 403 as an attack. It answered the
+    production host 403 on 2026-12-02.
+    """
+
+    def test_a_block_on_record_sends_nothing_and_leaves_the_week_pending(self, triage_settings):
+        from src.exceptions import ArxivBlockedError
+
+        result, apply_async, generate = _run_triage(
+            ArxivBlockedError("blocked"), [], triage_settings, task_kwargs={"week": "2026-11-23"}
+        )
+
+        assert result["status"] == "blocked"
+        assert generate.call_count == 0
+        assert apply_async.call_count == 0
+        _run_triage.gate.set_pending_week.assert_awaited_once_with("2026-11-23")
+        _run_triage.rerun.assert_not_called()
+        _run_triage.gate.probe_refused.assert_not_awaited()
+
+    def test_a_403_during_the_crawl_drops_the_run_and_schedules_no_rerun(self, triage_settings):
+        result, apply_async, generate = _run_triage(
+            _interrupted([_paper("2401.001")], 2000, reason="blocked"),
+            [],
+            triage_settings,
+            task_kwargs={"week": "2026-11-23"},
+        )
+
+        assert result["status"] == "blocked"
+        assert result["crawled"] == 0
+        assert generate.call_count == 0
+        assert apply_async.call_count == 0
+        _run_triage.gate.set_pending_week.assert_awaited_once_with("2026-11-23")
+        _run_triage.rerun.assert_not_called()
+
+
+class TestBlockProbeTask:
+    """The single request arXiv is owed after a 403, and what each answer does."""
+
+    @staticmethod
+    def _block(pending_week=None):
+        return SimpleNamespace(probes_refused=0, pending_week=pending_week)
+
+    def test_nothing_is_sent_when_no_probe_is_due(self, triage_settings):
+        gate = _mock_gate(None)
+
+        result, _, _ = _run_triage([], [], triage_settings, probe_block=gate)
+
+        assert result == {"status": "not_due"}
+        assert _run_triage.search.await_count == 0
+        _run_triage.arxiv.probe.assert_not_awaited()
+
+    def test_without_a_pending_week_it_is_one_small_request(self, triage_settings):
+        result, _, _ = _run_triage([], [], triage_settings, probe_block=self._block())
+
+        assert result == {"status": "probed", "outcome": "ok"}
+        _run_triage.arxiv.probe.assert_awaited_once()
+        assert _run_triage.search.await_count == 0
+        _run_triage.gate.clear.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("outcome", "method"),
+        [("blocked", "probe_refused"), ("inconclusive", "probe_inconclusive")],
+    )
+    def test_a_probe_that_is_not_answered_keeps_the_block(self, triage_settings, outcome, method):
+        gate = _mock_gate(self._block())
+
+        with patch("src.tasks.triage_tasks.get_arxiv_client") as get_client:
+            get_client.return_value.probe = AsyncMock(return_value=outcome)
+            with patch("src.tasks.triage_tasks.get_arxiv_block_gate", return_value=gate):
+                from src.tasks.triage_tasks import arxiv_block_probe_task
+
+                result = arxiv_block_probe_task()
+
+        assert result["outcome"] == outcome
+        getattr(gate, method).assert_awaited_once()
+        gate.clear.assert_not_awaited()
+
+    def test_with_a_pending_week_the_probe_is_that_weeks_crawl(self, triage_settings):
+        batch = TriageBatchResult(results=[_verdict("2401.001", True)])
+
+        result, apply_async, _ = _run_triage(
+            [_paper("2401.001")], [batch], triage_settings, probe_block=self._block("2026-11-23")
+        )
+
+        kwargs = _run_triage.search.await_args.kwargs
+        assert kwargs["probe"] is True
+        assert kwargs["start_date"] == "2026-11-23"
+        assert result["triage"]["status"] == "completed"
+        assert apply_async.call_count == 1
+        _run_triage.gate.clear.assert_awaited_once()
+        _run_triage.arxiv.probe.assert_not_awaited()
+
+    def test_a_refused_week_probe_advances_the_schedule(self, triage_settings):
+        result, _, generate = _run_triage(
+            _interrupted([], 0, reason="blocked"),
+            [],
+            triage_settings,
+            probe_block=self._block("2026-11-23"),
+        )
+
+        assert result["triage"]["status"] == "blocked"
+        assert generate.call_count == 0
+        _run_triage.gate.probe_refused.assert_awaited_once()
+        _run_triage.gate.clear.assert_not_awaited()
+        _run_triage.rerun.assert_not_called()
+
+    def test_a_week_probe_refused_with_a_429_proves_nothing(self, triage_settings):
+        result, _, _ = _run_triage(
+            _interrupted([], 0), [], triage_settings, probe_block=self._block("2026-11-23")
+        )
+
+        assert result["triage"]["status"] == "failed"
+        _run_triage.gate.probe_inconclusive.assert_awaited_once()
+        _run_triage.gate.clear.assert_not_awaited()
+        # The block is still on record, so a re-run could not send anything.
+        _run_triage.rerun.assert_not_called()
+
+    def test_pages_before_a_429_mean_arxiv_answered(self, triage_settings):
+        batch = TriageBatchResult(results=[_verdict("2401.001", True)])
+
+        result, _, _ = _run_triage(
+            _interrupted([_paper("2401.001")], 2000),
+            [batch],
+            triage_settings,
+            probe_block=self._block("2026-11-23"),
+        )
+
+        assert result["triage"]["status"] == "partial"
+        _run_triage.gate.clear.assert_awaited_once()
+        _run_triage.rerun.assert_called_once()
 
 
 class TestTriageSurvivorCap:

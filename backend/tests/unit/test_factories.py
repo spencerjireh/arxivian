@@ -176,6 +176,9 @@ class TestArxivClientFactory:
             arxiv_rate_limit_max_retries=2,
             arxiv_rate_limit_backoff_seconds=11.0,
             arxiv_rate_limit_backoff_max_seconds=44.0,
+            arxiv_crawl_page_size=2000,
+            arxiv_user_agent="Arxivian/1.0 (+https://example.org)",
+            redis_url="redis://localhost:6379/2",
         )
         get_arxiv_client.cache_clear()
         try:
@@ -188,3 +191,7 @@ class TestArxivClientFactory:
         assert client.rate_limit_max_retries == 2
         assert client.rate_limit_backoff_seconds == 11.0
         assert client.rate_limit_backoff_max_seconds == 44.0
+        assert client.client.page_size == 2000
+        assert client.user_agent == "Arxivian/1.0 (+https://example.org)"
+        # Without the gate a 403 would be neither recorded nor respected.
+        assert client.block_gate is not None

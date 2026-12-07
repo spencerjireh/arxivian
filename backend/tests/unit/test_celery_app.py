@@ -171,3 +171,12 @@ class TestCeleryAppConfiguration:
         from src.celery_app import celery_app
 
         assert "redis://" in celery_app.conf.redbeat_redis_url
+
+    def test_the_arxiv_block_probe_is_scheduled(self):
+        from celery.schedules import crontab
+
+        from src.celery_app import celery_app, parse_cron, settings
+
+        probe = celery_app.conf.beat_schedule["arxiv-block-probe"]
+        assert probe["task"] == "src.tasks.triage_tasks.arxiv_block_probe_task"
+        assert probe["schedule"] == crontab(**parse_cron(settings.arxiv_probe_schedule_cron))

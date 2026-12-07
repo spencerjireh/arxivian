@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import arxiv
 import httpx
@@ -16,22 +16,29 @@ import requests
 from tenacity import (
     before_sleep_log,
     retry,
-    retry_if_exception_type,
+    retry_if_exception,
     stop_after_attempt,
     wait_exponential,
 )
 
-from src.exceptions import ArxivAPIError
+from src.exceptions import ArxivAPIError, ArxivBlockedError
 from src.utils.logger import get_logger
+
+if TYPE_CHECKING:
+    from src.clients.arxiv_block import ArxivBlockGate
 
 log = get_logger(__name__)
 _tenacity_logger = logging.getLogger(__name__)
 
-# Safety cap on total papers scanned during date-filtered searches. The window itself is
-# the intended stop (see `window_start` in `_execute_date_filtered_search_sync`); this only
-# bounds a runaway. Raised from 500 with ARX-70's wider triage crawl, so that the cap on
-# results, not the scan budget, is what a caller tunes.
+# Default safety cap on total papers scanned during a date-filtered search. The window
+# itself is the intended stop (see `window_start` in `_execute_date_filtered_search_sync`);
+# this only bounds a runaway. A caller that knows its window is larger passes `scan_limit`
+# to `search_papers`, as the weekly triage crawl does.
 _DATE_FILTER_SCAN_LIMIT = 1500
+
+# arXiv's "you are blocked". Never retried: the API terms treat requests that continue
+# after a 403 as an attack. Recorded in `ArxivBlockGate` so nothing else sends either.
+_BLOCKED_STATUS = 403
 
 # Statuses arXiv uses to say "slow down". Anything else is an ordinary failure.
 _RATE_LIMIT_STATUSES = frozenset({429, 503})
@@ -45,6 +52,67 @@ _TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (
     arxiv.UnexpectedEmptyPageError,
     requests.exceptions.ConnectionError,
 )
+
+
+def _is_blocked(exc: BaseException) -> bool:
+    return isinstance(exc, arxiv.HTTPError) and exc.status == _BLOCKED_STATUS
+
+
+def _retryable_search_error(exc: BaseException) -> bool:
+    """tenacity predicate for the non-crawl search path: transient failures, never a 403."""
+    return not _is_blocked(exc) and isinstance(
+        exc,
+        (
+            arxiv.HTTPError,
+            arxiv.UnexpectedEmptyPageError,
+            requests.exceptions.ConnectionError,
+            ConnectionError,
+            TimeoutError,
+        ),
+    )
+
+
+def _retryable_pdf_error(exc: BaseException) -> bool:
+    """tenacity predicate for PDF downloads: the same errors as before, minus a 403."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code != _BLOCKED_STATUS
+    return isinstance(exc, (httpx.TimeoutException, httpx.ConnectError))
+
+
+class _ArxivSession(requests.Session):
+    """requests session that identifies this app to arXiv.
+
+    `arxiv.Client` passes its own `user-agent` header on every call, which beats a session
+    default, so the header is replaced per request instead.
+    """
+
+    def __init__(self, user_agent: str = ""):
+        super().__init__()
+        self.user_agent = user_agent
+
+    def request(self, method: Any, url: Any, *args: Any, **kwargs: Any) -> requests.Response:
+        if self.user_agent:
+            headers = {
+                k: v for k, v in (kwargs.get("headers") or {}).items() if k.lower() != "user-agent"
+            }
+            headers["User-Agent"] = self.user_agent
+            kwargs["headers"] = headers
+        return super().request(method, url, *args, **kwargs)
+
+
+class _PagedClient(arxiv.Client):
+    """`arxiv.Client` that never asks for a bigger page than the search can use.
+
+    The library requests `page_size` results per page whatever the search's `max_results`,
+    so one client cannot serve both a 2000-per-page crawl and a one-paper lookup. Capping
+    the page at what is left of `max_results` lets the crawl page size be large without
+    every small search downloading 2000 entries.
+    """
+
+    def _format_url(self, search: arxiv.Search, start: int, page_size: int) -> str:
+        if search.max_results:
+            page_size = max(1, min(page_size, search.max_results - start))
+        return super()._format_url(search, start, page_size)
 
 
 def parse_retry_after(value: str | None) -> float | None:
@@ -97,10 +165,14 @@ class ArxivCrawlInterruptedError(ArxivAPIError):
         details: dict[str, Any] | None,
         papers: list[ArxivPaper],
         next_offset: int,
+        reason: str = "not_retryable",
     ):
         super().__init__(message=message, details=details)
         self.papers = papers
         self.next_offset = next_offset
+        # Why it stopped: `blocked` (403), `rate_limit_retries_spent`, `deadline`,
+        # `transient_retries_spent` or `not_retryable`.
+        self.reason = reason
 
 
 class _CrawlDeadlineReached(Exception):
@@ -130,6 +202,9 @@ class ArxivClient:
         rate_limit_max_retries: int = 4,
         rate_limit_backoff_seconds: float = 30.0,
         rate_limit_backoff_max_seconds: float = 300.0,
+        page_size: int = 100,
+        user_agent: str = "",
+        block_gate: "ArxivBlockGate | None" = None,
     ):
         """
         Initialize arXiv client.
@@ -140,7 +215,14 @@ class ArxivClient:
             rate_limit_max_retries: Backoffs allowed per date-filtered crawl on a 429/503
             rate_limit_backoff_seconds: First backoff; doubles on each further one
             rate_limit_backoff_max_seconds: Ceiling on one backoff, `Retry-After` included
+            page_size: Results per API page (arXiv allows up to 2000); capped per search
+                at what the search can still use
+            user_agent: Sent as `User-Agent` on every API and PDF request when non-empty
+            block_gate: Shared 403 record. With one, no request is sent while a block is
+                on record and a 403 is written to it; without one (tests) nothing is gated
         """
+        self.block_gate = block_gate
+        self.user_agent = user_agent
         self.rate_limit_delay = rate_limit_delay
         self.rate_limit_max_retries = rate_limit_max_retries
         self.rate_limit_backoff_seconds = rate_limit_backoff_seconds
@@ -149,7 +231,10 @@ class ArxivClient:
         # page delay, so a rate-limited page was re-requested three more times within ~10s
         # and then abandoned. Retrying is done here instead, where a 429 can be told apart
         # and waited out (`_execute_date_filtered_search`, tenacity on `_execute_search`).
-        self.client = arxiv.Client(delay_seconds=page_delay_seconds, num_retries=0)
+        self.client = _PagedClient(
+            page_size=page_size, delay_seconds=page_delay_seconds, num_retries=0
+        )
+        self.client._session = _ArxivSession(user_agent)
         # arxiv.HTTPError carries only the status, so the header is read off the response.
         self._retry_after: float | None = None
         self.client._session.hooks["response"].append(self._record_retry_after)
@@ -158,6 +243,34 @@ class ArxivClient:
         """requests response hook: remember `Retry-After` from a rate-limited response."""
         if response.status_code in _RATE_LIMIT_STATUSES:
             self._retry_after = parse_retry_after(response.headers.get("Retry-After"))
+
+    async def _check_gate(self) -> None:
+        """Raise ArxivBlockedError instead of sending while a 403 is on record."""
+        if self.block_gate is not None:
+            await self.block_gate.check()
+
+    async def _record_block(self) -> None:
+        if self.block_gate is not None:
+            await self.block_gate.record_403()
+
+    def _probe_sync(self) -> None:
+        # One result of one category: the cheapest request the search API answers.
+        search = arxiv.Search(query="cat:cs.LG", max_results=1)
+        next(iter(self.client.results(search)), None)
+
+    async def probe(self) -> str:
+        """Send exactly one request, ignoring the block record, and say how arXiv answered:
+        `ok`, `blocked` (403) or `inconclusive` (anything else). Never retried. The caller
+        must hold the probe claim (`ArxivBlockGate.claim_probe`)."""
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(None, self._probe_sync)
+        except Exception as e:
+            outcome = "blocked" if _is_blocked(e) else "inconclusive"
+            log.warning("arxiv probe", outcome=outcome, error=str(e))
+            return outcome
+        log.info("arxiv probe", outcome="ok")
+        return "ok"
 
     def _rate_limit_wait(self, attempt: int) -> float:
         """Seconds to back off before retry number `attempt` (0-based) of a 429/503.
@@ -174,15 +287,7 @@ class ArxivClient:
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
-        retry=retry_if_exception_type(
-            (
-                arxiv.HTTPError,
-                arxiv.UnexpectedEmptyPageError,
-                requests.exceptions.ConnectionError,
-                ConnectionError,
-                TimeoutError,
-            )
-        ),
+        retry=retry_if_exception(_retryable_search_error),
         before_sleep=before_sleep_log(_tenacity_logger, logging.WARNING),
         reraise=True,
     )
@@ -218,10 +323,17 @@ class ArxivClient:
         Raises:
             ArxivAPIError: If search fails after all retries
         """
+        await self._check_gate()
         loop = asyncio.get_running_loop()
         try:
             return await loop.run_in_executor(None, self._execute_search_sync, search)
         except Exception as e:
+            if _is_blocked(e):
+                await self._record_block()
+                raise ArxivBlockedError(
+                    message="arXiv answered 403; not retried",
+                    details={"query": str(search.query), "reason": "blocked"},
+                ) from e
             raise ArxivAPIError(
                 message=f"arXiv search failed after retries: {e!s}",
                 details={"query": str(search.query), "error_type": type(e).__name__},
@@ -298,6 +410,7 @@ class ArxivClient:
         end_dt: datetime | None,
         start_offset: int = 0,
         deadline: float | None = None,
+        rate_limit_max_retries: int | None = None,
     ) -> list[ArxivPaper]:
         """Run the date-filtered scan, waiting out rate limits and resuming where it stopped.
 
@@ -305,6 +418,7 @@ class ArxivClient:
         per call -- per crawl, not per page, so the worst case is a fixed sum. Other
         transient failures get `_TRANSIENT_PAGE_RETRIES` immediate retries per page. Each
         retry resumes at the failed page; pages already fetched are never re-requested.
+        A 403 is neither: it is recorded as a block and the scan stops on that request.
 
         The waits are `asyncio.sleep` on the caller's loop rather than `time.sleep` in the
         executor thread, so cancelling the task stops them.
@@ -320,6 +434,11 @@ class ArxivClient:
         """
         loop = asyncio.get_running_loop()
         scan = _DateScan(start_offset=start_offset)
+        max_rate_limit_retries = (
+            self.rate_limit_max_retries
+            if rate_limit_max_retries is None
+            else rate_limit_max_retries
+        )
         rate_limit_retries = 0
         transient_retries = 0
         while True:
@@ -345,9 +464,12 @@ class ArxivClient:
                 gave_up = "not_retryable"
                 if isinstance(e, _CrawlDeadlineReached):
                     gave_up = "deadline"
+                elif status == _BLOCKED_STATUS:
+                    gave_up = "blocked"
+                    await self._record_block()
                 elif status in _RATE_LIMIT_STATUSES:
                     gave_up = "rate_limit_retries_spent"
-                    if rate_limit_retries < self.rate_limit_max_retries:
+                    if rate_limit_retries < max_rate_limit_retries:
                         wait = self._rate_limit_wait(rate_limit_retries)
                         rate_limit_retries += 1
                 elif isinstance(e, _TRANSIENT_ERRORS):
@@ -380,6 +502,7 @@ class ArxivClient:
                         },
                         papers=scan.matched,
                         next_offset=scan.offset,
+                        reason=gave_up,
                     ) from e
                 log.warning(
                     "arxiv page retry",
@@ -489,6 +612,9 @@ class ArxivClient:
         end_date: str | None = None,
         start_offset: int = 0,
         deadline: float | None = None,
+        scan_limit: int | None = None,
+        rate_limit_max_retries: int | None = None,
+        probe: bool = False,
     ) -> list[ArxivPaper]:
         """
         Search arXiv for papers matching criteria.
@@ -508,13 +634,22 @@ class ArxivClient:
                 from (`ArxivCrawlInterruptedError.next_offset`)
             deadline: Date-filtered only. `time.monotonic()` value past which no
                 rate-limit backoff may run and no further page is read
+            scan_limit: Date-filtered only. Absolute cap on results scanned, replacing
+                the default (3x `max_results`, at most 1500)
+            rate_limit_max_retries: Date-filtered only. Overrides the client's backoff
+                count for this crawl; 0 stops at the first 429/503
+            probe: Date-filtered only. Send although a block is on record; the caller
+                must hold the probe claim (`ArxivBlockGate.claim_probe`)
 
         Returns:
             List of ArxivPaper objects
 
         Raises:
             ArxivCrawlInterruptedError: a date-filtered crawl gave up part-way
+            ArxivBlockedError: a 403 is on record, so nothing was sent
         """
+        if not probe:
+            await self._check_gate()
         has_date_filter = bool(start_date or end_date)
 
         # Parse date strings once for client-side filtering (must be tz-aware
@@ -541,7 +676,10 @@ class ArxivClient:
             # stop early once past the target window. The scan cap scales with the
             # request so a small crawl does not page through 500 results (ARX-16).
             # The library counts the cap from index 0, so a resumed crawl adds its offset.
-            fetch_count = min(_DATE_FILTER_SCAN_LIMIT, max(max_results * 3, 1) + start_offset)
+            if scan_limit is not None:
+                fetch_count = scan_limit
+            else:
+                fetch_count = min(_DATE_FILTER_SCAN_LIMIT, max(max_results * 3, 1) + start_offset)
             sort_by = arxiv.SortCriterion.SubmittedDate
             sort_order = arxiv.SortOrder.Descending
         else:
@@ -572,6 +710,7 @@ class ArxivClient:
                 end_dt,
                 start_offset=start_offset,
                 deadline=deadline,
+                rate_limit_max_retries=rate_limit_max_retries,
             )
         else:
             raw_results = await self._execute_search(search)
@@ -601,6 +740,7 @@ class ArxivClient:
         Raises:
             ArxivAPIError: If download fails after retries
         """
+        await self._check_gate()
         Path(save_path).parent.mkdir(parents=True, exist_ok=True)
 
         log.debug("downloading pdf", url=pdf_url)
@@ -609,14 +749,15 @@ class ArxivClient:
         @retry(
             stop=stop_after_attempt(3),
             wait=wait_exponential(multiplier=1, min=2, max=10),
-            retry=retry_if_exception_type(
-                (httpx.HTTPStatusError, httpx.TimeoutException, httpx.ConnectError)
-            ),
+            # A 403 here is not recorded as a block (it can be about one file), but it is
+            # not asked for again either.
+            retry=retry_if_exception(_retryable_pdf_error),
             before_sleep=before_sleep_log(_tenacity_logger, logging.WARNING),
             reraise=True,
         )
         async def _download_with_retry() -> bytes:
-            async with httpx.AsyncClient(timeout=60.0) as client:
+            headers = {"User-Agent": self.user_agent} if self.user_agent else None
+            async with httpx.AsyncClient(timeout=60.0, headers=headers) as client:
                 response = await client.get(pdf_url, follow_redirects=True)
                 response.raise_for_status()
                 return response.content

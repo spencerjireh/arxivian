@@ -36,7 +36,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +48,7 @@ from src.services.scoring_service.triage import (
     get_triage_batch_prompt,
     normalize_arxiv_id,
 )
+from src.tasks.triage_tasks import resolve_week
 
 # Mirrors tasks/triage_tasks.py; keep them in step or the sample stops describing production.
 TRIAGE_BATCH_SIZE = 20
@@ -64,36 +65,29 @@ def _chunked(items: Sequence[Any], size: int) -> list[Sequence[Any]]:
 
 
 async def _crawl(
-    categories: list[str], max_per_category: int, lookback_days: int, pause_seconds: int
+    categories: list[str], max_results: int, week_start: date
 ) -> dict[str, dict[str, Any]]:
-    """Crawl each category, deduping globally by arxiv_id (first-seen category wins)."""
+    """One combined crawl of the week, as `triage_tasks._triage` does it."""
     arxiv_client = get_arxiv_client()
-    today = datetime.now(UTC).date()
-    start_date = (today - timedelta(days=lookback_days)).isoformat()
-    end_date = today.isoformat()
-
+    papers = await arxiv_client.search_papers(
+        query="",
+        categories=categories,
+        max_results=max_results,
+        start_date=week_start.isoformat(),
+        end_date=(week_start + timedelta(days=6)).isoformat(),
+        scan_limit=max_results * 3,
+    )
     candidates: dict[str, dict[str, Any]] = {}
-    for i, category in enumerate(categories):
-        if i > 0:
-            # Same pacing as production: back-to-back scans trip arXiv's rate limit (ARX-16).
-            await asyncio.sleep(pause_seconds)
-        papers = await arxiv_client.search_papers(
-            query="",
-            categories=[category],
-            max_results=max_per_category,
-            start_date=start_date,
-            end_date=end_date,
-        )
-        for paper in papers:
-            if paper.arxiv_id in candidates:
-                continue
-            candidates[paper.arxiv_id] = {
-                "arxiv_id": paper.arxiv_id,
-                "title": paper.title,
-                "abstract": paper.abstract,
-                "category": category,
-            }
-        _progress(f"  {category}: {len(papers)} returned, {len(candidates)} unique so far")
+    for paper in papers:
+        if paper.arxiv_id in candidates:
+            continue
+        candidates[paper.arxiv_id] = {
+            "arxiv_id": paper.arxiv_id,
+            "title": paper.title,
+            "abstract": paper.abstract,
+            "category": next((c for c in paper.categories if c in categories), categories[0]),
+        }
+    _progress(f"  {len(papers)} returned, {len(candidates)} unique")
     return candidates
 
 
@@ -179,13 +173,12 @@ async def _collect(args: argparse.Namespace) -> list[dict[str, Any]]:
     """Crawl, classify and join. Returns the rows; writing them is the caller's job."""
     settings = get_settings()
     categories = args.categories or settings.triage_categories
-    max_per_category = args.max_per_category or settings.triage_max_per_category
+    max_results = args.max_results or settings.triage_max_results
     cap = args.cap or settings.triage_max_survivors
+    week_start = resolve_week(args.week, datetime.now(UTC).date())
 
-    _progress(f"crawling {categories} (max {max_per_category}/category)...")
-    candidates = await _crawl(
-        categories, max_per_category, args.lookback_days, settings.arxiv_crawl_pause_seconds
-    )
+    _progress(f"crawling {categories} for the week of {week_start} (max {max_results})...")
+    candidates = await _crawl(categories, max_results, week_start)
     crawled = list(candidates.values())
     _progress(f"classifying {len(crawled)} candidates...")
     verdicts = await _classify(crawled, settings.triage_batch_concurrency)
@@ -196,8 +189,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, help="JSONL destination")
     parser.add_argument("--categories", nargs="*", help="default: TRIAGE_CATEGORIES")
-    parser.add_argument("--max-per-category", type=int, help="default: TRIAGE_MAX_PER_CATEGORY")
-    parser.add_argument("--lookback-days", type=int, default=7)
+    parser.add_argument("--max-results", type=int, help="default: TRIAGE_MAX_RESULTS")
+    parser.add_argument("--week", help="Monday (YYYY-MM-DD); default: the last week that ended")
     parser.add_argument("--cap", type=int, help="survivor cap; default: TRIAGE_MAX_SURVIVORS")
     args = parser.parse_args()
 

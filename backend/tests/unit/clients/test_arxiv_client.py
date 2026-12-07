@@ -16,7 +16,7 @@ from src.clients.arxiv_client import (
     ArxivCrawlInterruptedError,
     parse_retry_after,
 )
-from src.exceptions import ArxivAPIError
+from src.exceptions import ArxivAPIError, ArxivBlockedError
 
 
 def _make_result(
@@ -676,3 +676,239 @@ class TestResumeFromOffset:
         search, offset = captured[0]
         assert offset == 200
         assert search.max_results == 500
+
+
+def _gate(blocked: bool = False) -> MagicMock:
+    """ArxivBlockGate stand-in: `check` raises when `blocked`."""
+    gate = MagicMock()
+    gate.check = AsyncMock(side_effect=ArxivBlockedError("blocked") if blocked else None)
+    gate.record_403 = AsyncMock()
+    return gate
+
+
+class TestBlockedBy403:
+    """A 403 is sent once and never again.
+
+    arXiv's terms treat requests that continue after a 403 as an attack. Before this, a
+    403 was an `arxiv.HTTPError` like any other: three more tries per page on the crawl,
+    three attempts on a lookup.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_crawl_stops_on_the_403_and_records_it(self):
+        gate = _gate()
+        client = ArxivClient(block_gate=gate)
+        feed = _FlakyFeed(_window_results(5), [_http_error(403)] * 5, fail_at=2)
+
+        with pytest.raises(ArxivCrawlInterruptedError) as excinfo:
+            await _crawl(client, feed)
+
+        # One run of pages, no second call: the failed page was not asked for again.
+        assert feed.offsets == [0]
+        assert excinfo.value.reason == "blocked"
+        assert excinfo.value.details["status"] == 403
+        assert len(excinfo.value.papers) == 2
+        gate.record_403.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_403_on_the_first_request_is_one_request(self):
+        gate = _gate()
+        client = ArxivClient(block_gate=gate)
+        feed = _FlakyFeed(_window_results(5), [_http_error(403)] * 5, fail_at=0)
+
+        with pytest.raises(ArxivCrawlInterruptedError):
+            await _crawl(client, feed)
+
+        assert feed.offsets == [0]
+        gate.record_403.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_lookup_does_not_retry_a_403(self):
+        gate = _gate()
+        client = ArxivClient(block_gate=gate)
+        calls = MagicMock(side_effect=_http_error(403))
+
+        with (
+            patch.object(client.client, "results", calls),
+            pytest.raises(ArxivBlockedError),
+        ):
+            await client.get_paper_by_id("2602.99001")
+
+        assert calls.call_count == 1
+        gate.record_403.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_lookup_still_retries_other_http_errors(self):
+        client = ArxivClient(block_gate=_gate())
+        calls = MagicMock(side_effect=_http_error(500))
+
+        with (
+            patch.object(client.client, "results", calls),
+            patch("tenacity.nap.time.sleep"),
+            pytest.raises(ArxivAPIError) as excinfo,
+        ):
+            await client.get_paper_by_id("2602.99001")
+
+        assert calls.call_count == 3
+        assert not isinstance(excinfo.value, ArxivBlockedError)
+        client.block_gate.record_403.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_without_a_gate_a_403_still_is_not_retried(self):
+        client = ArxivClient()
+        feed = _FlakyFeed(_window_results(5), [_http_error(403)] * 5, fail_at=2)
+
+        with pytest.raises(ArxivCrawlInterruptedError):
+            await _crawl(client, feed)
+
+        assert feed.offsets == [0]
+
+
+class TestBlockOnRecord:
+    """While a 403 is on record, no public method sends anything."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda c: c.search_papers(query="x", max_results=5),
+            lambda c: c.search_papers(query="", categories=["cs.LG"], start_date="2026-02-14"),
+            lambda c: c.get_paper_by_id("2602.99001"),
+            lambda c: c.get_papers_by_ids(["2602.99001"]),
+            lambda c: c.download_pdf("https://arxiv.org/pdf/2602.99001", "/nonexistent/x.pdf"),
+        ],
+    )
+    async def test_every_entry_point_refuses_without_sending(self, call):
+        client = ArxivClient(block_gate=_gate(blocked=True))
+        results = MagicMock()
+
+        with (
+            patch.object(client.client, "results", results),
+            patch("src.clients.arxiv_client.httpx.AsyncClient") as http,
+            pytest.raises(ArxivBlockedError),
+        ):
+            await call(client)
+
+        results.assert_not_called()
+        http.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_the_probe_crawl_is_the_one_call_let_through(self):
+        client = ArxivClient(block_gate=_gate(blocked=True))
+        feed = _FlakyFeed(_window_results(3), [])
+
+        results, _ = await _crawl(client, feed, probe=True)
+
+        assert len(results) == 3
+        assert feed.offsets == [0]
+
+
+class TestProbe:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("failure", "outcome"),
+        [
+            (None, "ok"),
+            (_http_error(403), "blocked"),
+            (_http_error(429), "inconclusive"),
+            (requests.exceptions.ConnectionError("reset"), "inconclusive"),
+        ],
+    )
+    async def test_one_request_whatever_the_answer(self, failure, outcome):
+        client = ArxivClient(block_gate=_gate(blocked=True))
+        calls = MagicMock(side_effect=failure, return_value=iter([]))
+
+        with patch.object(client.client, "results", calls):
+            assert await client.probe() == outcome
+
+        assert calls.call_count == 1
+        assert calls.call_args.args[0].max_results == 1
+
+
+class TestPageSizeAndIdentity:
+    def _sent(self, client: ArxivClient, search: arxiv.Search, entries: int = 0) -> MagicMock:
+        """Run `search` through the real library against a canned 200 and return the
+        adapter, whose `send` calls are the requests that would have reached arXiv."""
+        body = (
+            '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom" '
+            'xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">'
+            f"<opensearch:totalResults>{entries}</opensearch:totalResults></feed>"
+        )
+        response = requests.Response()
+        response.status_code = 200
+        response._content = body.encode()
+        adapter = MagicMock()
+        adapter.send.return_value = response
+        client.client._session.mount("https://", adapter)
+        list(client.client.results(search))
+        return adapter
+
+    def test_a_crawl_asks_for_full_pages(self):
+        client = ArxivClient(page_size=2000)
+        adapter = self._sent(client, arxiv.Search(query="cat:cs.LG", max_results=24000))
+
+        url = adapter.send.call_args.args[0].url
+        assert "max_results=2000" in url
+
+    def test_a_small_search_asks_only_for_what_it_needs(self):
+        """One client serves both: a one-paper lookup must not download a 2000-entry page."""
+        client = ArxivClient(page_size=2000)
+        adapter = self._sent(client, arxiv.Search(id_list=["2602.99001"], max_results=1))
+
+        url = adapter.send.call_args.args[0].url
+        assert "max_results=1&" in url or url.endswith("max_results=1")
+
+    def test_the_last_page_is_capped_at_what_is_left_of_the_scan(self):
+        client = ArxivClient(page_size=2000)
+        search = arxiv.Search(query="cat:cs.LG", max_results=2500)
+
+        assert "max_results=500" in client.client._format_url(search, 2000, 2000)
+
+    def test_the_configured_user_agent_replaces_the_librarys(self):
+        client = ArxivClient(user_agent="Arxivian/1.0 (+https://example.org)")
+        adapter = self._sent(client, arxiv.Search(query="cat:cs.LG", max_results=1))
+
+        assert adapter.send.call_args.args[0].headers["User-Agent"] == (
+            "Arxivian/1.0 (+https://example.org)"
+        )
+
+    def test_without_one_the_librarys_own_is_kept(self):
+        client = ArxivClient()
+        adapter = self._sent(client, arxiv.Search(query="cat:cs.LG", max_results=1))
+
+        assert adapter.send.call_args.args[0].headers["User-Agent"].startswith("arxiv.py/")
+
+
+class TestCrawlOverrides:
+    @pytest.mark.asyncio
+    async def test_scan_limit_replaces_the_default_cap(self, client: ArxivClient):
+        captured: list[arxiv.Search] = []
+
+        def capture(search: arxiv.Search, offset: int = 0):
+            captured.append(search)
+            return iter([])
+
+        with patch.object(client.client, "results", side_effect=capture):
+            await client.search_papers(
+                query="",
+                categories=["cs.LG", "cs.CV"],
+                max_results=8000,
+                start_date="2026-02-14",
+                scan_limit=24000,
+            )
+
+        assert captured[0].max_results == 24000
+        assert captured[0].query == "cat:cs.LG OR cat:cs.CV"
+
+    @pytest.mark.asyncio
+    async def test_zero_rate_limit_retries_stops_at_the_first_429(self):
+        """The hour-later re-run: one refusal and it is done, with no backoff."""
+        client = ArxivClient()
+        feed = _FlakyFeed(_window_results(5), [_http_error(429)] * 5, fail_at=2)
+
+        with pytest.raises(ArxivCrawlInterruptedError) as excinfo:
+            await _crawl(client, feed, rate_limit_max_retries=0)
+
+        assert feed.offsets == [0]
+        assert excinfo.value.reason == "rate_limit_retries_spent"
+        assert excinfo.value.next_offset == 2

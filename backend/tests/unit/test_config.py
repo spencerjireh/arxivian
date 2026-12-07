@@ -37,7 +37,10 @@ class TestSettings:
 
     def test_arxiv_crawl_defaults(self):
         settings = Settings(clerk_domain=_CLERK)
-        assert settings.arxiv_crawl_pause_seconds == 30
+        assert settings.arxiv_crawl_page_size == 2000
+        assert settings.arxiv_user_agent == ""
+        assert settings.triage_max_results == 8000
+        assert settings.triage_rerun_delay_seconds == 3600
         assert settings.arxiv_page_delay_seconds == 5.0
         assert settings.arxiv_rate_limit_max_retries == 4
         assert settings.arxiv_rate_limit_backoff_seconds == 30.0
@@ -46,8 +49,13 @@ class TestSettings:
         # The crawl budget has to leave classification its share of the task's limit.
         assert settings.triage_crawl_budget_seconds <= settings.triage_task_timeout // 2
 
-    def test_triage_runs_off_the_top_of_the_hour(self):
+    def test_triage_runs_on_tuesday_off_the_top_of_the_hour(self):
+        """Tuesday: arXiv releases weekend submissions on Monday evening US time."""
         settings = Settings(clerk_domain=_CLERK)
-        minute = settings.triage_schedule_cron.split()[0]
+        minute, _hour, _dom, _month, day_of_week = settings.triage_schedule_cron.split()
         assert minute == "17"
-        assert settings.triage_schedule_cron == "17 6 * * 1"
+        assert day_of_week == "2"
+
+    def test_the_block_probe_runs_hourly_off_the_top_of_the_hour(self):
+        settings = Settings(clerk_domain=_CLERK)
+        assert settings.arxiv_probe_schedule_cron == "47 * * * *"
