@@ -164,22 +164,47 @@ The onboarding profile lives in `users.preferences["feed_profile"]` (`schemas/us
 **Celery** (`tasks/`): Redis broker, RedBeat scheduler, Flower on 5555. `ingest_tasks`,
 `cleanup_tasks`, `scheduled_tasks` (nightly ingest; a no-op until the system user's
 `arxiv_searches` is set, and unrelated to the feed since triage crawls arXiv itself),
-`triage_tasks` (weekly Stage 1; `TRIAGE_MAX_PER_CATEGORY` is deliberately wide enough to
-reach the start of the lookback window -- check `stop_reason=window_start` on the `arxiv date
-scan` line, since anything else means the crawl only sampled the newest slice, ARX-70.
+`triage_tasks` (weekly Stage 1, Tuesday 06:17 UTC over the Monday-to-Sunday week that
+ended two days earlier -- arXiv releases weekend and late-Friday submissions on Monday
+evening US time, so a Monday-morning crawl measured 2876 papers for a week that held 3700 a
+day later. The crawl is **one combined query** over every category with 2000-result pages,
+read newest-first until the first paper older than the week: 2-3 requests for the whole
+week, where one scan per category capped at 500 took 20-30 and returned about half of it.
+Check `stop_reason=window_start` on the `arxiv date scan` line, since anything else means
+the week was truncated (ARX-70); `TRIAGE_MAX_RESULTS` is only a runaway bound.
 `TRIAGE_MAX_SURVIVORS` is a **floor**: `_apply_survivor_cap` takes a tie group straddling the
 cut whole, because `rough_implementability` is far too coarse to split one -- on a
 1588-paper crawl it had 38 distinct values over 1363 keepers with 72% on six round numbers,
 so a plain slice decided inclusion by crawl order. At the cap of 150 that ran in production,
 83 papers tied on 72 and nine were enqueued while 74 were dropped on list position alone.
-Watch `tie_extra` on the `triage_survivors_capped` line. The crawl isolates each category:
-one failing is logged as `triage_category_failed`, named in `failed_categories` on
-`triage_completed`, and the run continues -- an unguarded call cost the entire week of
-2026-10-26 when arXiv answered 429 on page 5 of cs.LG, the first of four. A crawl that
-returns nothing at all reports `status=failed` rather than an empty success, because
-"nothing crawled" and "nothing qualified" must not look alike. Note arXiv tolerated
-`TRIAGE_MAX_PER_CATEGORY=500` (5 pages) twice and 429'd at 1500, so going wider needs
-slower paging, not just a bigger number),
+Watch `tie_extra` on the `triage_survivors_capped` line. A crawl that returns nothing
+reports `status=failed` rather than an empty success,
+because "nothing crawled" and "nothing qualified" must not look alike; one that stopped
+part-way reports `status=partial`. **Rate limiting**: arXiv staff describe the 429 as
+server capacity, not a per-client quota, so the remedy is fewer requests and coming back
+later. `arxiv.Client`'s own retries are off (`num_retries=0`) and
+`ArxivClient._execute_date_filtered_search` owns them: on a 429/503 it waits `Retry-After`
+when arXiv sends one (it has not so far), else `ARXIV_RATE_LIMIT_BACKOFF_SECONDS` doubling
+per retry, each wait capped at `ARXIV_RATE_LIMIT_BACKOFF_MAX_SECONDS`, at most
+`ARXIV_RATE_LIMIT_MAX_RETRIES` times per crawl (30 + 60 + 120 + 240 = 450s by default),
+then resumes at the failed page, so pages already fetched are kept. When it gives up it
+raises `ArxivCrawlInterruptedError` carrying the papers so far, `next_offset` and a
+`reason`; triage classifies those papers and schedules **one** re-run
+`TRIAGE_RERUN_DELAY_SECONDS` later (`triage_rerun_scheduled`) that resumes at that offset,
+does not back off and never schedules another. If that fails too the week waits for a
+backfill by hand. The crawl phase is bounded by `TRIAGE_CRAWL_BUDGET_SECONDS` (1500,
+clamped to half of `TRIAGE_TASK_TIMEOUT`). Stage 2 task ids are keyed on the week, so the
+re-run and a backfill produce the same id for the same paper. **403**: arXiv's terms treat
+requests that continue after a 403 as an attack, and it answered the production host 403
+on 2026-12-02. A 403 is never retried anywhere in `ArxivClient`. From the API it is written
+to Redis (`clients/arxiv_block.py`, key `arxiv:block`), and while that record exists
+**every** arXiv call in the app -- triage, nightly ingest, the on-demand paper lookup, PDF
+downloads -- raises `ArxivBlockedError` without sending (the lookup answers 503
+`ARXIV_UNAVAILABLE`). Redis being unreachable reads as blocked. `arxiv_block_probe_task`
+runs hourly and is a Redis read unless a probe is due: 1 day after the 403, then 2 and 4
+days after each refused probe, then every 7. The probe is exactly one request; if a triage
+week was missed it is the first page of that week's crawl, which continues when arXiv
+answers. An answer clears the record. Triage reports `status=blocked` meanwhile),
 `score_tasks` (Stage 2; retries only on no-full-text / TypeSafe transient errors, honors
 `retry_after`), `digest_tasks` (**nightly**: it only ranks scores created inside the current
 ISO week and the feed reads nothing but `digest.ranking`, so a weekly build hid everything
@@ -262,9 +287,16 @@ generated release notes (`release.yml`). Moving the stack between servers:
   opened 2026-09-22.
 - Run a task by hand: `docker exec <celery-worker> uv run celery -A src.celery_app call
   src.tasks.triage_tasks.triage_new_papers_task` (same for `digest_tasks.build_digest_task`).
+  Backfill a past week by its Monday: add `--kwargs '{"week": "2026-11-23"}'`. It costs one
+  extra request per ~2000 papers published since that week, and its scores join the digest
+  of the week they are created in.
+- arXiv block: `docker exec <redis> redis-cli -a "$REDIS_PASSWORD" -n 2 get arxiv:block`
+  shows the record and the next probe time (epoch seconds). Deleting `arxiv:block` lifts it
+  by hand; do that only when arXiv has said the block is gone, because the next call is
+  then a real request.
 - Compose env wiring: only variables listed under a service's `environment:` reach that
   container. Settings are validated at import, so `celery-beat` carries `CLERK_DOMAIN` plus
-  the schedule crons; feed knobs (`TRIAGE_*`, `ONDEMAND_SCORE_LOCK_SECONDS`) are on `app`
+  the schedule crons; feed knobs (`TRIAGE_*`, `ARXIV_*`, `ONDEMAND_SCORE_LOCK_SECONDS`) are on `app`
   and `celery-worker`, the `ONDEMAND_SCORE_DAILY_*` budgets on `app` only.
   `TYPESAFE_API_KEY` is required for `backend` and `worker`.
 - Semantic Scholar runs keyless and is now only the paper-scoped chat tool (ARX-73): a Redis

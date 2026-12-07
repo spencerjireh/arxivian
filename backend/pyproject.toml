@@ -57,6 +57,7 @@ dependencies = [
     # by pulling kombu 5.7.0a1 -- a pre-release of Celery's transport (see #78).
     # Lift once a stable kombu accepts redis>=6.5.
     "redis>=5.0.0,<6.5",
+    "requests>=2.32",
 ]
 
 # PEP 735 groups. `dev` is uv's default group (`uv sync` installs it; the production

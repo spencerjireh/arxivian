@@ -14,6 +14,7 @@ from langgraph.graph.state import CompiledStateGraph
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.clients.anthropic_client import AnthropicClient
+from src.clients.arxiv_block import ArxivBlockGate
 from src.clients.arxiv_client import ArxivClient
 from src.clients.base_llm_client import ANTHROPIC, OPENAI, BaseLLMClient, provider_from_model
 from src.clients.embeddings_client import EmbeddingsClient
@@ -46,8 +47,22 @@ from src.utils.pdf_parser import PDFParser
 
 
 @lru_cache(maxsize=1)
+def get_arxiv_block_gate() -> ArxivBlockGate:
+    return ArxivBlockGate(get_settings().redis_url)
+
+
+@lru_cache(maxsize=1)
 def get_arxiv_client() -> ArxivClient:
-    return ArxivClient()
+    settings = get_settings()
+    return ArxivClient(
+        page_delay_seconds=settings.arxiv_page_delay_seconds,
+        rate_limit_max_retries=settings.arxiv_rate_limit_max_retries,
+        rate_limit_backoff_seconds=settings.arxiv_rate_limit_backoff_seconds,
+        rate_limit_backoff_max_seconds=settings.arxiv_rate_limit_backoff_max_seconds,
+        page_size=settings.arxiv_crawl_page_size,
+        user_agent=settings.arxiv_user_agent,
+        block_gate=get_arxiv_block_gate(),
+    )
 
 
 @lru_cache(maxsize=1)
