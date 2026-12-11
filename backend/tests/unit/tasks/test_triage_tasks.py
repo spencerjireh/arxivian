@@ -425,6 +425,7 @@ class TestCombinedCrawl:
         assert kwargs["start_offset"] == 0
         assert kwargs["rate_limit_max_retries"] is None
         assert kwargs["probe"] is False
+        assert kwargs["date_range_in_query"] is True
         assert isinstance(kwargs["deadline"], float)
 
     def test_a_paper_is_filed_under_its_first_wanted_category(self, triage_settings):
