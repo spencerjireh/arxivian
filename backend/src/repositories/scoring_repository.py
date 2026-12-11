@@ -145,20 +145,23 @@ class ScoringRepository:
         end: datetime,
         rubric_version: str,
     ) -> list[tuple[PaperScore, Paper]]:
-        """Gate-passing scores created in `[start, end)`, joined to their paper.
+        """Gate-passing scores of papers published in `[start, end)`, joined to their paper.
 
         Candidate set for a weekly digest snapshot (ARX-7): only rows under `rubric_version`
-        that pass the data-availability gate (`data_availability_score == 100`). Category
-        filtering is left to the caller (bounded weekly volume). Ordered by creation time; the
-        digest task re-orders by provisional composite.
+        that pass the data-availability gate (`data_availability_score == 100`). The window is
+        on `papers.published_date`, not on when the score was written: a backfilled or late
+        crawl is scored in a later week than the one it belongs to, and selecting by
+        `paper_scores.created_at` filed two crawled weeks under one digest on 2026-12-07.
+        Category filtering is left to the caller (bounded weekly volume). Ordered by creation
+        time; the digest task re-orders by provisional composite.
         """
         stmt = (
             select(PaperScore, Paper)
             .join(Paper, PaperScore.paper_id == Paper.id)
             .where(
                 PaperScore.rubric_version == rubric_version,
-                PaperScore.created_at >= start,
-                PaperScore.created_at < end,
+                Paper.published_date >= start,
+                Paper.published_date < end,
                 PaperScore.data_availability_score == 100,
             )
             .order_by(PaperScore.created_at)

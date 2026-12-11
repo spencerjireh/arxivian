@@ -74,9 +74,8 @@ celery_app.conf.beat_schedule = {
         "task": "src.tasks.triage_tasks.arxiv_block_probe_task",
         "schedule": crontab(**parse_cron(settings.arxiv_probe_schedule_cron)),
     },
-    # Nightly, not weekly: the build only ranks scores created inside the current ISO week
-    # and the feed reads nothing but digest.ranking, so a weekly build hid everything Stage 2
-    # finished after it (ARX-67). The upsert makes re-running it safe.
+    # Nightly, not weekly: the feed reads nothing but digest.ranking, so a weekly build hid
+    # everything Stage 2 finished after it (ARX-67). The upsert makes re-running it safe.
     "daily-digest": {
         "task": "src.tasks.digest_tasks.build_digest_task",
         "schedule": crontab(**parse_cron(settings.digest_schedule_cron)),

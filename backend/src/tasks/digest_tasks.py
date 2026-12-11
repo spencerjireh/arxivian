@@ -1,7 +1,9 @@
 """Stage 3 driver: build the weekly digest snapshot (ARX-7).
 
-Snapshots this ISO week's gate-passing scored papers into a cached `digests` ranking so past
-weeks render without recomputation. The per-user weighted composite + compute-profile match
+Snapshots a week's gate-passing scored papers into a cached `digests` ranking so past weeks
+render without recomputation. A digest week holds the papers **published in the Monday-to-Sunday
+week before it**, which is the week `weekly-triage` crawls on that Tuesday; membership follows
+the paper's publication date, never the day it happened to be scored. The per-user weighted composite + compute-profile match
 are applied at read time (ARX-10), not here -- the baked order is a provisional default only.
 Scheduled after `weekly-triage` so scored papers exist. Follows the `daily_ingest_task` /
 `triage_new_papers_task` driver shape (no bind/retry; owns its commit).
@@ -9,7 +11,7 @@ Scheduled after `weekly-triage` so scored papers exist. Follows the `daily_inges
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,25 +40,47 @@ _week_start = week_start_for
 _category_key = category_key_for
 
 
+# The nightly build refreshes this many digest weeks, newest first: the current one and the
+# one before it, so a paper whose Stage 2 finished after its digest week ended still lands in
+# that week. Older weeks are rebuilt only by hand (`week=`).
+RECENT_DIGEST_WEEKS = 2
+
+
+def publication_window(week_start: date) -> tuple[datetime, datetime]:
+    """`[start, end)` of the publication week a digest keyed `week_start` covers."""
+    end = datetime(week_start.year, week_start.month, week_start.day, tzinfo=UTC)
+    return end - timedelta(days=7), end
+
+
+def resolve_digest_week(week: str | None, today: date) -> date | None:
+    """The Monday named by `week` (ISO date), or None when no week was asked for."""
+    if week is None:
+        return None
+    week_start = date.fromisoformat(week)
+    if week_start.weekday() != 0:
+        raise ValueError(f"week must be a Monday, got {week}")
+    if week_start > _week_start(today):
+        raise ValueError(f"week {week} has not started")
+    return week_start
+
+
 async def build_digest_for_week(
     session: AsyncSession,
     *,
     categories: list[str],
-    now: datetime,
+    week_start: date,
 ) -> dict[str, Any]:
-    """Build (or refresh) the digest snapshot for `now`'s ISO week and `categories`.
+    """Build (or refresh) the digest snapshot keyed `week_start` for `categories`.
 
-    Selects gate-passing scores created in the week, keeps those whose categories intersect
-    the set, ranks them by provisional composite, and upserts the `digests` row. Flushes but
-    does NOT commit -- the caller owns the transaction. Injectable `now`/`categories` keep it
-    deterministic under test.
+    Selects gate-passing scores of papers published in the week before `week_start`, keeps
+    those whose categories intersect the set, ranks them by provisional composite, and
+    upserts the `digests` row. Flushes but does NOT commit -- the caller owns the
+    transaction.
     """
     category_set = set(categories)
     category_key = _category_key(categories)
 
-    week_start = _week_start(now.date())
-    start_dt = datetime(week_start.year, week_start.month, week_start.day, tzinfo=UTC)
-    end_dt = start_dt + timedelta(days=7)
+    start_dt, end_dt = publication_window(week_start)
 
     rows = await ScoringRepository(session).list_scores_for_digest(
         start=start_dt, end=end_dt, rubric_version=RUBRIC_VERSION
@@ -100,26 +124,44 @@ async def build_digest_for_week(
 
 
 @celery_app.task(name="src.tasks.digest_tasks.build_digest_task")
-def build_digest_task() -> dict[str, Any]:
-    """Build (or refresh) the current week's digest snapshot for the configured categories."""
-    log.info("build_digest_started")
+def build_digest_task(week: str | None = None) -> dict[str, Any]:
+    """Build (or refresh) digest snapshots for the configured categories.
 
-    async def _run() -> dict[str, Any]:
+    With no argument: the current digest week and the one before it. With `week` (the
+    Monday of a digest week, ISO date): that week only, for a backfill.
+    """
+    today = datetime.now(UTC).date()
+    asked = resolve_digest_week(week, today)
+    current = _week_start(today)
+    weeks = (
+        [asked]
+        if asked is not None
+        else [current - timedelta(days=7 * n) for n in range(RECENT_DIGEST_WEEKS)]
+    )
+    log.info("build_digest_started", weeks=[w.isoformat() for w in weeks])
+
+    async def _run() -> list[dict[str, Any]]:
         settings = get_settings()
         async with AsyncSessionLocal() as session:
-            result = await build_digest_for_week(
-                session,
-                categories=settings.triage_categories,
-                now=datetime.now(UTC),
-            )
+            built = [
+                await build_digest_for_week(
+                    session,
+                    categories=settings.triage_categories,
+                    week_start=week_start,
+                )
+                for week_start in weeks
+            ]
             await session.commit()
-        return {"status": "completed", **result}
+        return built
 
-    result = run_async(_run())
-    log.info(
-        "build_digest_completed",
-        week_start=result["week_start"],
-        category_key=result["category_key"],
-        paper_count=result["paper_count"],
-    )
-    return result
+    built = run_async(_run())
+    for result in built:
+        log.info(
+            "build_digest_completed",
+            week_start=result["week_start"],
+            category_key=result["category_key"],
+            paper_count=result["paper_count"],
+        )
+    # The first entry is the week asked for, or the current one; its fields stay at the top
+    # level so the result reads as it did when the task built a single week.
+    return {"status": "completed", **built[0], "weeks": built}
