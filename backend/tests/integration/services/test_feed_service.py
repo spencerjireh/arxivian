@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import date
 
 import pytest
 
@@ -92,7 +92,6 @@ async def _scored(db_session, sample_paper_data, arxiv_id, *, scores, feas_level
 
 @pytest.mark.asyncio
 async def test_feed_end_to_end(db_session, sample_paper_data, created_user):
-    now = datetime.now(UTC)
     categories = ["cs.LG", "cs.CV"]
     top = await _scored(
         db_session,
@@ -110,7 +109,8 @@ async def test_feed_end_to_end(db_session, sample_paper_data, created_user):
         feas_level=3,
         categories=["cs.CV"],
     )
-    await build_digest_for_week(db_session, categories=categories, now=now)
+    # sample_paper_data is published 2023-01-15, a Sunday: the digest of the Monday after.
+    await build_digest_for_week(db_session, categories=categories, week_start=date(2023, 1, 16))
 
     service = FeedService(
         digest_repo=DigestRepository(db_session),

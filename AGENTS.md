@@ -206,9 +206,16 @@ days after each refused probe, then every 7. The probe is exactly one request; i
 week was missed it is the first page of that week's crawl, which continues when arXiv
 answers. An answer clears the record. Triage reports `status=blocked` meanwhile),
 `score_tasks` (Stage 2; retries only on no-full-text / TypeSafe transient errors, honors
-`retry_after`), `digest_tasks` (**nightly**: it only ranks scores created inside the current
-ISO week and the feed reads nothing but `digest.ranking`, so a weekly build hid everything
-Stage 2 finished after it -- ARX-67; the upsert makes re-running it safe),
+`retry_after`), `digest_tasks` (**nightly**, because the feed reads nothing but
+`digest.ranking` and a weekly build hid everything Stage 2 finished after it -- ARX-67; the
+upsert makes re-running it safe. A digest keyed on a Monday holds the gate-passing papers **published in the
+Monday-to-Sunday week before it**, the week triage crawls that Tuesday. Membership follows
+`papers.published_date`, not when the score was written: selecting by
+`paper_scores.created_at` filed the backfilled week of 2026-11-23 and the scheduled week of
+2026-11-30 under one digest, 887 papers under 2026-12-07 with two empty weeks beside it. The
+nightly run builds the current digest week and the one before; `week` (a Monday) builds one
+older week by hand. A digest whose stored ranking predates this rule keeps it until that
+week is rebuilt),
 `embedding_tasks` (`reembed_chunks_task`, run by hand after an embedding-model change;
 keyset cursor, re-enqueues itself under the task time limit).
 `runtime.py` owns the per-process event loop and `run_async`; `signals.py` starts it and
@@ -288,8 +295,10 @@ generated release notes (`release.yml`). Moving the stack between servers:
 - Run a task by hand: `docker exec <celery-worker> uv run celery -A src.celery_app call
   src.tasks.triage_tasks.triage_new_papers_task` (same for `digest_tasks.build_digest_task`).
   Backfill a past week by its Monday: add `--kwargs '{"week": "2026-11-23"}'`. It costs one
-  extra request per ~2000 papers published since that week, and its scores join the digest
-  of the week they are created in.
+  extra request per ~2000 papers published since that week. Its papers belong to the digest
+  keyed one week later (`2026-11-30` for that crawl); once Stage 2 has finished, build it
+  with `digest_tasks.build_digest_task --kwargs '{"week": "2026-11-30"}'`, since the nightly
+  run only reaches back one week.
 - arXiv block: `docker exec <redis> redis-cli -a "$REDIS_PASSWORD" -n 2 get arxiv:block`
   shows the record and the next probe time (epoch seconds). Deleting `arxiv:block` lifts it
   by hand; do that only when arXiv has said the block is gone, because the next call is
@@ -393,7 +402,8 @@ generated release notes (`release.yml`). Moving the stack between servers:
   survivor count, so watch `no_verdict` on `triage_completed`, which should be ~0.
 - `POST /stream` rejects unknown fields; the chat store allows one mounted panel at a time.
 - Scoring needs `TYPESAFE_API_KEY`, but the client is built only inside the task, so the API
-  starts without it. An on-demand score joins the feed only at the next digest build.
+  starts without it. An on-demand score joins the feed only at the next digest build, and
+  only if the paper's publication week is one the nightly build still covers.
 - A public read of an unknown paper leaves a `papers` row with `pdf_processed=false` and no
   text; `IngestService` treats such a row as absent and fills it in place, so never add an
   exists-only skip there.
