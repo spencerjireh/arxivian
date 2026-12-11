@@ -177,11 +177,11 @@ class Settings(BaseSettings):
     # instead of losing all of them to the hard kill.
     triage_task_timeout: int = 3000
 
-    # Stage 3 digest -- cached ranking snapshot for the current ISO week, rebuilt nightly.
-    # Weekly was wrong: build_digest_task only ranks scores created inside the week, the feed
-    # reads nothing but digest.ranking, and Stage 2 takes far longer than the 2h that used to
-    # separate it from triage -- so anything scored later stayed invisible until the next
-    # Monday (ARX-67). The build is an idempotent upsert, so re-running it nightly is safe.
+    # Stage 3 digest -- cached ranking snapshots, rebuilt nightly for the current digest week
+    # and the one before it. Weekly was wrong: the feed reads nothing but digest.ranking and
+    # Stage 2 takes far longer than the 2h that used to separate it from triage, so anything
+    # scored later stayed invisible until the next Monday (ARX-67). The build is an
+    # idempotent upsert, so re-running it nightly is safe.
     digest_schedule_cron: str = "0 8 * * *"  # Daily at 8am UTC
 
 
