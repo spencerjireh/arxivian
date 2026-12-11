@@ -167,11 +167,16 @@ The onboarding profile lives in `users.preferences["feed_profile"]` (`schemas/us
 `triage_tasks` (weekly Stage 1, Tuesday 06:17 UTC over the Monday-to-Sunday week that
 ended two days earlier -- arXiv releases weekend and late-Friday submissions on Monday
 evening US time, so a Monday-morning crawl measured 2876 papers for a week that held 3700 a
-day later. The crawl is **one combined query** over every category with 2000-result pages,
-read newest-first until the first paper older than the week: 2-3 requests for the whole
-week, where one scan per category capped at 500 took 20-30 and returned about half of it.
-Check `stop_reason=window_start` on the `arxiv date scan` line, since anything else means
-the week was truncated (ARX-70); `TRIAGE_MAX_RESULTS` is only a runaway bound.
+day later. The crawl is **one combined query** over every category with the week named as a
+`submittedDate:[... TO ...]` range and 2000-result pages, read newest-first: 2-3 requests
+for the whole week, where one scan per category capped at 500 took 20-30 and returned about
+half of it. The range is what lets a backfill start at its own week; without it a crawl of
+2026-11-16 paged through about 10000 newer results and arXiv answered HTTP 500 at offset
+10000. The client-side date filter and the stop at the first older paper stay, so a range
+arXiv ignored would cost only what the crawl always did. Check `stop_reason` on the `arxiv
+date scan` line: `range_exhausted` (arXiv ran out of the range short of the scan cap) or
+`window_start` means the whole week was seen, anything else that it was truncated (ARX-70);
+`TRIAGE_MAX_RESULTS` is only a runaway bound.
 `TRIAGE_MAX_SURVIVORS` is a **floor**: `_apply_survivor_cap` takes a tie group straddling the
 cut whole, because `rough_implementability` is far too coarse to split one -- on a
 1588-paper crawl it had 38 distinct values over 1363 keepers with 72% on six round numbers,
@@ -183,16 +188,22 @@ because "nothing crawled" and "nothing qualified" must not look alike; one that 
 part-way reports `status=partial`. **Rate limiting**: arXiv staff describe the 429 as
 server capacity, not a per-client quota, so the remedy is fewer requests and coming back
 later. `arxiv.Client`'s own retries are off (`num_retries=0`) and
-`ArxivClient._execute_date_filtered_search` owns them: on a 429/503 it waits `Retry-After`
-when arXiv sends one (it has not so far), else `ARXIV_RATE_LIMIT_BACKOFF_SECONDS` doubling
-per retry, each wait capped at `ARXIV_RATE_LIMIT_BACKOFF_MAX_SECONDS`, at most
+`ArxivClient._execute_date_filtered_search` owns them: on a 429/503 it waits
+`ARXIV_RATE_LIMIT_BACKOFF_SECONDS` doubling per retry, lengthened to `Retry-After` when
+arXiv asks for more (it has not sent one so far; a `Retry-After: 0` cannot shorten the
+wait), each wait capped at `ARXIV_RATE_LIMIT_BACKOFF_MAX_SECONDS`, at most
 `ARXIV_RATE_LIMIT_MAX_RETRIES` times per crawl (30 + 60 + 120 + 240 = 450s by default),
-then resumes at the failed page, so pages already fetched are kept. When it gives up it
+then resumes at the failed page, so pages already fetched are kept. Other transient
+failures (a 5xx, a dropped connection, an empty page) get three retries per page, 10 + 20
++ 40s apart. When it gives up it
 raises `ArxivCrawlInterruptedError` carrying the papers so far, `next_offset` and a
 `reason`; triage classifies those papers and schedules **one** re-run
 `TRIAGE_RERUN_DELAY_SECONDS` later (`triage_rerun_scheduled`) that resumes at that offset,
 does not back off and never schedules another. If that fails too the week waits for a
-backfill by hand. The crawl phase is bounded by `TRIAGE_CRAWL_BUDGET_SECONDS` (1500,
+backfill by hand. A countdown task sits unacked in the worker until it runs, so Redis
+redelivers it once the broker's visibility timeout passes: at Redis's 3600s default the
+3600s re-run of 2026-12-11 ran twice under one task id. `CELERY_BROKER_VISIBILITY_TIMEOUT`
+(21600) must stay above every countdown. The crawl phase is bounded by `TRIAGE_CRAWL_BUDGET_SECONDS` (1500,
 clamped to half of `TRIAGE_TASK_TIMEOUT`). Stage 2 task ids are keyed on the week, so the
 re-run and a backfill produce the same id for the same paper. **403**: arXiv's terms treat
 requests that continue after a 403 as an attack, and it answered the production host 403
@@ -294,8 +305,9 @@ generated release notes (`release.yml`). Moving the stack between servers:
   opened 2026-09-22.
 - Run a task by hand: `docker exec <celery-worker> uv run celery -A src.celery_app call
   src.tasks.triage_tasks.triage_new_papers_task` (same for `digest_tasks.build_digest_task`).
-  Backfill a past week by its Monday: add `--kwargs '{"week": "2026-11-23"}'`. It costs one
-  extra request per ~2000 papers published since that week. Its papers belong to the digest
+  Backfill a past week by its Monday: add `--kwargs '{"week": "2026-11-23"}'`. The crawl
+  names the week as a date range, so an old week costs the same 2-3 requests as a new one.
+  Its papers belong to the digest
   keyed one week later (`2026-11-30` for that crawl); once Stage 2 has finished, build it
   with `digest_tasks.build_digest_task --kwargs '{"week": "2026-11-30"}'`, since the nightly
   run only reaches back one week.

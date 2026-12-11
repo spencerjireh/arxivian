@@ -12,6 +12,7 @@ import requests
 from src.clients.arxiv_client import (
     _DATE_FILTER_SCAN_LIMIT,
     _TRANSIENT_PAGE_RETRIES,
+    _TRANSIENT_RETRY_BASE_SECONDS,
     ArxivClient,
     ArxivCrawlInterruptedError,
     parse_retry_after,
@@ -262,6 +263,127 @@ class TestDateFilteredSearchConfig:
 
         assert captured_search[0].sort_by == arxiv.SortCriterion.SubmittedDate
         assert captured_search[0].sort_order == arxiv.SortOrder.Descending
+
+
+class TestDateRangeInQuery:
+    """A crawl can name its window to arXiv, so it starts there instead of at today.
+
+    Without it a backfill of a week three weeks back read about 10000 newer results first,
+    and arXiv answered HTTP 500 at offset 10000 (2026-12-11).
+    """
+
+    @staticmethod
+    def _capture(client: ArxivClient, results: list | None = None):
+        captured: list[arxiv.Search] = []
+
+        def capture(search: arxiv.Search, offset: int = 0):
+            captured.append(search)
+            return iter(results or [])
+
+        return captured, patch.object(client.client, "results", side_effect=capture)
+
+    @pytest.mark.asyncio
+    async def test_the_week_is_sent_as_a_submitted_date_range(self, client: ArxivClient):
+        captured, patched = self._capture(client)
+        with patched:
+            await client.search_papers(
+                query="",
+                categories=["cs.LG", "cs.CL"],
+                max_results=100,
+                start_date="2026-11-16",
+                end_date="2026-11-22",
+                date_range_in_query=True,
+            )
+
+        assert captured[0].query == (
+            "(cat:cs.LG OR cat:cs.CL) AND submittedDate:[202611160000 TO 202611230000]"
+        )
+        assert captured[0].sort_by == arxiv.SortCriterion.SubmittedDate
+
+    @pytest.mark.asyncio
+    async def test_off_by_default(self, client: ArxivClient):
+        captured, patched = self._capture(client)
+        with patched:
+            await client.search_papers(
+                query="",
+                categories=["cs.LG"],
+                max_results=100,
+                start_date="2026-11-16",
+                end_date="2026-11-22",
+            )
+
+        assert "submittedDate" not in captured[0].query
+
+    @pytest.mark.asyncio
+    async def test_needs_both_ends_of_the_window(self, client: ArxivClient):
+        captured, patched = self._capture(client)
+        with patched:
+            await client.search_papers(
+                query="",
+                categories=["cs.LG"],
+                max_results=100,
+                start_date="2026-11-16",
+                date_range_in_query=True,
+            )
+
+        assert "submittedDate" not in captured[0].query
+
+    @pytest.mark.asyncio
+    async def test_the_paper_at_midnight_after_the_window_is_still_filtered_out(
+        self, client: ArxivClient
+    ):
+        feed = [
+            _make_result("2611.00003", _utc(2026, 11, 23), "midnight after"),
+            _make_result("2611.00002", _utc(2026, 11, 22), "last day"),
+            _make_result("2611.00001", _utc(2026, 11, 16), "first day"),
+        ]
+        _, patched = self._capture(client, feed)
+        with patched:
+            results = await client.search_papers(
+                query="",
+                categories=["cs.LG"],
+                max_results=100,
+                start_date="2026-11-16",
+                end_date="2026-11-22",
+                date_range_in_query=True,
+            )
+
+        assert [p.arxiv_id for p in results] == ["2611.00002", "2611.00001"]
+
+    @pytest.mark.asyncio
+    async def test_running_out_of_the_range_is_complete_coverage(self, client: ArxivClient):
+        feed = [_make_result(f"2611.0000{i}", _utc(2026, 11, 20), f"P{i}") for i in range(3)]
+        _, patched = self._capture(client, feed)
+        with patched, patch("src.clients.arxiv_client.log") as mock_log:
+            await client.search_papers(
+                query="",
+                categories=["cs.LG"],
+                max_results=100,
+                start_date="2026-11-16",
+                end_date="2026-11-22",
+                date_range_in_query=True,
+            )
+
+        fields = TestDateScanCoverage._scan_log(mock_log)
+        assert fields["stop_reason"] == "range_exhausted"
+        assert fields["scanned"] == 3
+
+    @pytest.mark.asyncio
+    async def test_hitting_the_scan_cap_is_still_truncation(self, client: ArxivClient):
+        feed = [_make_result(f"2611.{i:05d}", _utc(2026, 11, 20), f"P{i}") for i in range(6)]
+        _, patched = self._capture(client, feed)
+        with patched, patch("src.clients.arxiv_client.log") as mock_log:
+            await client.search_papers(
+                query="",
+                categories=["cs.LG"],
+                max_results=100,
+                start_date="2026-11-16",
+                end_date="2026-11-22",
+                scan_limit=6,
+                date_range_in_query=True,
+            )
+
+        assert TestDateScanCoverage._scan_log(mock_log)["stop_reason"] == "scan_exhausted"
 
 
 class TestNonDateSearch:
@@ -516,6 +638,23 @@ class TestRateLimitBackoff:
         assert _waits(sleep) == [77.0, 60.0]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("header", [0.0, 5.0])
+    async def test_a_short_retry_after_cannot_shorten_the_backoff(self, header: float):
+        """`Retry-After: 0` (or a date already past) used to mean an immediate retry."""
+        client = ArxivClient()
+
+        def arxiv_says_now(_failure):
+            client._retry_after = header
+
+        feed = _FlakyFeed(
+            _window_results(1), [_http_error(429)] * 2, fail_at=0, on_failure=arxiv_says_now
+        )
+
+        _, sleep = await _crawl(client, feed)
+
+        assert _waits(sleep) == [30.0, 60.0]
+
+    @pytest.mark.asyncio
     async def test_gives_up_after_the_bounded_retries_and_hands_back_what_it_fetched(self):
         client = ArxivClient(rate_limit_max_retries=2)
         feed = _FlakyFeed(_window_results(6), [_http_error(429)] * 3)
@@ -615,13 +754,13 @@ class TestTransientPageRetries:
             arxiv.UnexpectedEmptyPageError("u", 0, MagicMock()),
         ],
     )
-    async def test_retried_at_once_without_a_backoff(self, failure):
+    async def test_retried_after_a_short_wait(self, failure):
         client = ArxivClient()
         feed = _FlakyFeed(_window_results(4), [failure])
 
         results, sleep = await _crawl(client, feed)
 
-        assert _waits(sleep) == [0.0]
+        assert _waits(sleep) == [_TRANSIENT_RETRY_BASE_SECONDS]
         assert feed.offsets == [0, 2]
         assert len(results) == 4
 
@@ -637,6 +776,20 @@ class TestTransientPageRetries:
 
         assert excinfo.value.details["reason"] == "transient_retries_spent"
         assert len(feed.offsets) == _TRANSIENT_PAGE_RETRIES + 1
+
+    @pytest.mark.asyncio
+    async def test_retries_of_a_failing_page_are_spaced_out_doubling(self):
+        """Four requests to a page answering 500 went out inside 17s on 2026-12-11."""
+        client = ArxivClient()
+        feed = _FlakyFeed(
+            _window_results(2), [_http_error(500)] * _TRANSIENT_PAGE_RETRIES, fail_at=0
+        )
+
+        results, sleep = await _crawl(client, feed)
+
+        base = _TRANSIENT_RETRY_BASE_SECONDS
+        assert _waits(sleep) == [base * 2**i for i in range(_TRANSIENT_PAGE_RETRIES)]
+        assert len(results) == 2
 
     @pytest.mark.asyncio
     async def test_an_unknown_error_is_not_retried(self):

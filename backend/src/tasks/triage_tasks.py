@@ -175,9 +175,12 @@ async def _triage(
     crawl_budget = min(settings.triage_crawl_budget_seconds, _TRIAGE_TIMEOUT // 2)
     crawl_deadline = time.monotonic() + crawl_budget
 
-    # One query over every category, newest first, read until the first paper older than
-    # the week. Measured on production: the whole week (about 3700 papers) in 2-3 requests,
+    # One query over every category with the week named as a submittedDate range, newest
+    # first. Measured on production: the whole week (about 3700 papers) in 2-3 requests,
     # where one scan per category capped at 500 took 20-30 and returned about half of it.
+    # The range is what lets a backfill start at its own week: without it a crawl of a
+    # week three weeks back read about 10000 newer results first, and arXiv answered HTTP
+    # 500 at offset 10000 (2026-12-11).
     papers: Sequence[Any] = ()
     interrupted: ArxivCrawlInterruptedError | None = None
     try:
@@ -192,6 +195,7 @@ async def _triage(
             scan_limit=settings.triage_max_results * 3,
             rate_limit_max_retries=0 if rerun else None,
             probe=probe,
+            date_range_in_query=True,
         )
     except SoftTimeLimitExceeded:
         raise
