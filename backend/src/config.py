@@ -109,6 +109,13 @@ class Settings(BaseSettings):
     celery_broker_url: str = "redis://redis:6379/0"
     celery_result_backend: str = "redis://redis:6379/1"
     celery_task_timeout: int = 600  # 10 minutes
+    # Seconds the Redis broker waits for an ack before handing a task to another worker. A
+    # countdown or ETA task is held unacked by the worker until it runs, so any delay at or
+    # past this is delivered twice: Redis's default is 3600s, the triage re-run delay was
+    # 3600s, and the 2026-12-11 re-run ran twice under one task id. Keep it well above the
+    # longest countdown (`triage_rerun_delay_seconds`, the Stage 2 enqueue stagger). The
+    # cost is that a task held by a worker that dies is redelivered only this long after.
+    celery_broker_visibility_timeout: int = 21600
 
     # API Authentication
     api_key: str = ""
@@ -128,16 +135,17 @@ class Settings(BaseSettings):
     triage_categories: list[str] = ["cs.LG", "cs.CL", "cs.CV", "cs.AI"]
     # Cap on papers taken from one week's crawl. A runaway bound, not a tuning knob: a
     # normal week is about 3700 across the four categories, and the crawl is meant to stop
-    # at the window start (`stop_reason=window_start` on the `arxiv date scan` line).
-    # Anything else means the week was truncated. The scan itself may read 3x this many
-    # results, which is what lets a backfill page past newer weeks to reach an old one.
+    # at the window: `stop_reason=range_exhausted` (arXiv returned the whole submittedDate
+    # range) or `window_start` on the `arxiv date scan` line. Anything else means the week
+    # was truncated. The scan itself may read 3x this many results.
     triage_max_results: int = 8000
     # Results per arXiv API page. 2000 is arXiv's maximum and what makes a week two or
     # three requests instead of forty; the client caps it per search at what is needed.
     arxiv_crawl_page_size: int = 2000
     # A crawl that 429s through its whole in-run backoff triages what it has and schedules
     # one re-run this long after, resuming at the failed page. arXiv says its 429 is server
-    # capacity, so later is the only remedy. The re-run stops at its first refusal.
+    # capacity, so later is the only remedy. The re-run stops at its first refusal. Must
+    # stay below `celery_broker_visibility_timeout`, or the re-run is delivered twice.
     triage_rerun_delay_seconds: int = 3600
     # Sent as User-Agent on every arXiv request when set, e.g.
     # "Arxivian/1.0 (+https://example.org)". Empty keeps the arxiv library's own.

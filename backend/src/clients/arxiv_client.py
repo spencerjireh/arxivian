@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -42,11 +42,13 @@ _BLOCKED_STATUS = 403
 
 # Statuses arXiv uses to say "slow down". Anything else is an ordinary failure.
 _RATE_LIMIT_STATUSES = frozenset({429, 503})
-# Consecutive immediate retries of one page for failures that are not rate limiting (a
-# dropped connection, an unexpectedly empty page, a 5xx). `arxiv.Client` still spaces them
-# by its page delay. This replaces the library's own `num_retries`, which is off -- see
-# `ArxivClient.__init__`.
+# Consecutive retries of one page for failures that are not rate limiting (a dropped
+# connection, an unexpectedly empty page, a 5xx), waiting `_TRANSIENT_RETRY_BASE_SECONDS`
+# doubling per retry: 10 + 20 + 40s. They used to go out at once, which put four requests
+# to a failing page inside 17s on the 2026-12-11 backfill. This replaces the library's own
+# `num_retries`, which is off -- see `ArxivClient.__init__`.
 _TRANSIENT_PAGE_RETRIES = 3
+_TRANSIENT_RETRY_BASE_SECONDS = 10.0
 _TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (
     arxiv.HTTPError,
     arxiv.UnexpectedEmptyPageError,
@@ -275,13 +277,14 @@ class ArxivClient:
     def _rate_limit_wait(self, attempt: int) -> float:
         """Seconds to back off before retry number `attempt` (0-based) of a 429/503.
 
-        arXiv's `Retry-After` wins when present; otherwise exponential from the base. Both
-        are held under the ceiling so the worst case stays computable.
+        Exponential from the base, lengthened to arXiv's `Retry-After` when that asks for
+        more. The header can only lengthen a wait: `Retry-After: 0` (or a date already
+        past) used to mean an immediate retry of a refused page. Held under the ceiling so
+        the worst case stays computable.
         """
+        wait = self.rate_limit_backoff_seconds * (2**attempt)
         if self._retry_after is not None:
-            wait = self._retry_after
-        else:
-            wait = self.rate_limit_backoff_seconds * (2**attempt)
+            wait = max(wait, self._retry_after)
         return min(wait, self.rate_limit_backoff_max_seconds)
 
     @retry(
@@ -411,12 +414,13 @@ class ArxivClient:
         start_offset: int = 0,
         deadline: float | None = None,
         rate_limit_max_retries: int | None = None,
+        range_in_query: bool = False,
     ) -> list[ArxivPaper]:
         """Run the date-filtered scan, waiting out rate limits and resuming where it stopped.
 
         A 429/503 is backed off (`_rate_limit_wait`) at most `rate_limit_max_retries` times
         per call -- per crawl, not per page, so the worst case is a fixed sum. Other
-        transient failures get `_TRANSIENT_PAGE_RETRIES` immediate retries per page. Each
+        transient failures get `_TRANSIENT_PAGE_RETRIES` spaced retries per page. Each
         retry resumes at the failed page; pages already fetched are never re-requested.
         A 403 is neither: it is recorded as a block and the scan stops on that request.
 
@@ -427,6 +431,9 @@ class ArxivClient:
             start_offset: Result index to start from, to resume an interrupted crawl.
             deadline: `time.monotonic()` value bounding the crawl: no backoff runs if it
                 would end past it, and no further page is read after it.
+            range_in_query: The search names the window as a `submittedDate` range, so
+                arXiv returns only the window and running out of results short of the
+                scan cap is the complete answer (`range_exhausted`).
 
         Raises:
             ArxivCrawlInterruptedError: retries or the deadline ran out, or the failure is
@@ -475,8 +482,8 @@ class ArxivClient:
                 elif isinstance(e, _TRANSIENT_ERRORS):
                     gave_up = "transient_retries_spent"
                     if transient_retries < _TRANSIENT_PAGE_RETRIES:
+                        wait = _TRANSIENT_RETRY_BASE_SECONDS * (2**transient_retries)
                         transient_retries += 1
-                        wait = 0.0
                 if wait is not None and deadline is not None and time.monotonic() + wait > deadline:
                     wait = None
                     gave_up = "deadline"
@@ -516,10 +523,18 @@ class ArxivClient:
                 )
                 await asyncio.sleep(wait)
 
-        # `window_start` is the only outcome that proves the whole window was seen. For
-        # `scan_exhausted`, compare `scanned` with `scan_cap`: short of it means arXiv had
-        # nothing more, at it means we were truncated. `scanned` doubles as the cost signal,
-        # since arxiv.Client pages at 100 with its page delay between pages.
+        if (
+            range_in_query
+            and stop_reason == "scan_exhausted"
+            and search.max_results is not None
+            and scan.offset < search.max_results
+        ):
+            stop_reason = "range_exhausted"
+
+        # `window_start` and `range_exhausted` are the outcomes that prove the whole window
+        # was seen. For `scan_exhausted`, compare `scanned` with `scan_cap`: short of it
+        # means arXiv had nothing more, at it means we were truncated. `scanned` doubles as
+        # the cost signal: one request per page.
         log.info(
             "arxiv date scan",
             scanned=scan.scanned,
@@ -589,6 +604,16 @@ class ArxivClient:
         return cleaned, date_clause
 
     @staticmethod
+    def _submitted_range(start_dt: datetime, end_dt: datetime) -> str:
+        """`submittedDate` clause covering whole days `start_dt`..`end_dt` (GMT, as arXiv's
+        `published` is). The upper bound is midnight after the last day, since arXiv's
+        bounds are minutes and a 2359 bound would drop that day's last minute; the paper
+        at exactly midnight, if any, is removed by the client-side filter."""
+        low = start_dt.strftime("%Y%m%d") + "0000"
+        high = (end_dt + timedelta(days=1)).strftime("%Y%m%d") + "0000"
+        return f"submittedDate:[{low} TO {high}]"
+
+    @staticmethod
     def _paper_in_date_range(
         paper: ArxivPaper,
         start_dt: datetime | None = None,
@@ -615,6 +640,7 @@ class ArxivClient:
         scan_limit: int | None = None,
         rate_limit_max_retries: int | None = None,
         probe: bool = False,
+        date_range_in_query: bool = False,
     ) -> list[ArxivPaper]:
         """
         Search arXiv for papers matching criteria.
@@ -640,6 +666,12 @@ class ArxivClient:
                 count for this crawl; 0 stops at the first 429/503
             probe: Date-filtered only. Send although a block is on record; the caller
                 must hold the probe claim (`ArxivBlockGate.claim_probe`)
+            date_range_in_query: Needs both dates. Also send the window to arXiv as a
+                `submittedDate` range, so the results start at the window instead of at
+                today. Without it a backfill pages through every newer paper first, and
+                arXiv answered HTTP 500 at result 10000 on the 2026-12-11 backfill of
+                2026-11-16. The client-side filter and the early stop still apply, so a
+                range arXiv ignored would only cost the pages it always did.
 
         Returns:
             List of ArxivPaper objects
@@ -670,6 +702,10 @@ class ArxivClient:
             date_clause = extracted_date
             if date_clause:
                 full_query = f"({full_query}) AND {date_clause}" if full_query else date_clause
+
+        range_in_query = date_range_in_query and start_dt is not None and end_dt is not None
+        if range_in_query and start_dt is not None and end_dt is not None:
+            full_query = f"({full_query}) AND {self._submitted_range(start_dt, end_dt)}"
 
         if has_date_filter:
             # Lazy iteration: sort by date descending, scan up to the limit,
@@ -711,6 +747,7 @@ class ArxivClient:
                 start_offset=start_offset,
                 deadline=deadline,
                 rate_limit_max_retries=rate_limit_max_retries,
+                range_in_query=range_in_query,
             )
         else:
             raw_results = await self._execute_search(search)

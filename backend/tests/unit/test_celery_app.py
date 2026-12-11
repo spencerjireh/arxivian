@@ -180,3 +180,13 @@ class TestCeleryAppConfiguration:
         probe = celery_app.conf.beat_schedule["arxiv-block-probe"]
         assert probe["task"] == "src.tasks.triage_tasks.arxiv_block_probe_task"
         assert probe["schedule"] == crontab(**parse_cron(settings.arxiv_probe_schedule_cron))
+
+    def test_a_delayed_task_fits_inside_the_broker_visibility_timeout(self):
+        """Redis hands an unacked task to another worker after the visibility timeout, and a
+        countdown task stays unacked until it runs. At the 3600s default the 3600s triage
+        re-run of 2026-12-11 ran twice under one task id."""
+        from src.celery_app import celery_app, settings
+
+        timeout = celery_app.conf.broker_transport_options["visibility_timeout"]
+        assert timeout == settings.celery_broker_visibility_timeout
+        assert settings.triage_rerun_delay_seconds < timeout

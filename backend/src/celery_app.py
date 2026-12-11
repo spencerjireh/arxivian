@@ -45,6 +45,9 @@ celery_app.conf.update(
     task_time_limit=settings.celery_task_timeout,
     worker_prefetch_multiplier=1,  # Fair task distribution
     task_acks_late=True,  # Re-queue on worker crash
+    # A countdown task is held unacked until it runs, so it must fit inside this or Redis
+    # delivers it a second time (see `celery_broker_visibility_timeout`).
+    broker_transport_options={"visibility_timeout": settings.celery_broker_visibility_timeout},
     result_expires=86400,  # Results expire after 24 hours
     beat_scheduler="redbeat.RedBeatScheduler",
     redbeat_redis_url=settings.celery_broker_url,
