@@ -121,9 +121,12 @@ def get_typesafe_client(model: str | None = None) -> TypeSafeClient:
 
 @lru_cache(maxsize=8)
 def _build_llm_client(
-    model: str, structured_output_model: str | None, cache_system: bool
+    model: str,
+    structured_output_model: str | None,
+    cache_system: bool,
+    service_tier: str | None = None,
 ) -> BaseLLMClient:
-    """One client per distinct (model, structured model, caching) triple.
+    """One client per distinct (model, structured model, caching, service tier).
 
     The provider prefix on `model` picks the implementation. Cached because each client owns
     an HTTP connection pool, and the roles below resolve to only a handful of combinations.
@@ -158,6 +161,8 @@ def _build_llm_client(
         model=model,
         timeout=timeout,
         structured_output_model=structured_output_model,
+        service_tier=service_tier,
+        flex_timeout=float(settings.llm_flex_timeout_seconds),
     )
 
 
@@ -168,8 +173,11 @@ def get_triage_llm_client() -> BaseLLMClient:
     """
     settings = get_settings()
     model = settings.triage_llm_model or settings.default_llm_model
-    # Triage is entirely structured calls, so the structured model follows the role.
-    return _build_llm_client(model, model, False)
+    # Triage is entirely structured calls, so the structured model follows the role. It
+    # runs in the background, so it can take OpenAI's slower, half-price Flex tier
+    # (`TRIAGE_SERVICE_TIER`); Anthropic has no such tier and ignores it.
+    tier = settings.triage_service_tier or None
+    return _build_llm_client(model, model, False, tier)
 
 
 def get_agent_llm_client() -> BaseLLMClient:

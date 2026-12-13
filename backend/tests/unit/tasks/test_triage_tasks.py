@@ -335,6 +335,17 @@ class TestTriageMissingVerdicts:
         assert generate.await_count == 1
         assert result["no_verdict"] == 0
 
+    def test_a_run_where_every_batch_fails_is_failed(self, triage_settings):
+        """3317 papers and no verdicts read as `completed` on 2026-12-11 (model shut down)."""
+        papers = [_paper(f"2401.{i:03d}") for i in range(3)]
+        result, apply_async, _ = _run_triage(
+            {"cs.LG": papers}, [RuntimeError("404 model_not_found")] * 2, triage_settings
+        )
+        assert result["status"] == "failed"
+        assert result["reason"] == "no paper got a verdict"
+        assert result["no_verdict"] == 3
+        apply_async.assert_not_called()
+
     def test_soft_timeout_skips_the_retry(self, triage_settings):
         """More calls after the soft limit would reach the hard limit -- the ARX-67 failure."""
         triage_settings.triage_batch_concurrency = 1
