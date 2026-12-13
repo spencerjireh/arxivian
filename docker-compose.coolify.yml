@@ -58,11 +58,15 @@ services:
       CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/1
 
       # LLM
-      DEFAULT_LLM_MODEL: ${DEFAULT_LLM_MODEL:-openai/gpt-5-nano}
-      STRUCTURED_OUTPUT_MODEL: ${STRUCTURED_OUTPUT_MODEL:-openai/gpt-5-nano}
+      DEFAULT_LLM_MODEL: ${DEFAULT_LLM_MODEL:-openai/gpt-6-luna}
+      STRUCTURED_OUTPUT_MODEL: ${STRUCTURED_OUTPUT_MODEL:-openai/gpt-6-luna}
       # Per-role overrides; empty means use DEFAULT_LLM_MODEL. The provider prefix on the
       # value picks the client, so either role can be pointed at anthropic/ independently.
       TRIAGE_LLM_MODEL: ${TRIAGE_LLM_MODEL:-}
+      # OpenAI tier for triage calls: flex is half price and slower, and falls back to the
+      # standard tier when refused or past LLM_FLEX_TIMEOUT_SECONDS. Empty sends no tier.
+      TRIAGE_SERVICE_TIER: ${TRIAGE_SERVICE_TIER-flex}
+      LLM_FLEX_TIMEOUT_SECONDS: ${LLM_FLEX_TIMEOUT_SECONDS:-180}
       AGENT_LLM_MODEL: ${AGENT_LLM_MODEL:-}
       AGENT_PROMPT_CACHING: ${AGENT_PROMPT_CACHING:-false}
       # Required only when a model string names anthropic/; the factory raises if it is
@@ -162,11 +166,15 @@ services:
       CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/0
       CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/1
       OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY}
-      DEFAULT_LLM_MODEL: ${DEFAULT_LLM_MODEL:-openai/gpt-5-nano}
-      STRUCTURED_OUTPUT_MODEL: ${STRUCTURED_OUTPUT_MODEL:-openai/gpt-5-nano}
+      DEFAULT_LLM_MODEL: ${DEFAULT_LLM_MODEL:-openai/gpt-6-luna}
+      STRUCTURED_OUTPUT_MODEL: ${STRUCTURED_OUTPUT_MODEL:-openai/gpt-6-luna}
       # Per-role overrides; empty means use DEFAULT_LLM_MODEL. The provider prefix on the
       # value picks the client, so either role can be pointed at anthropic/ independently.
       TRIAGE_LLM_MODEL: ${TRIAGE_LLM_MODEL:-}
+      # OpenAI tier for triage calls: flex is half price and slower, and falls back to the
+      # standard tier when refused or past LLM_FLEX_TIMEOUT_SECONDS. Empty sends no tier.
+      TRIAGE_SERVICE_TIER: ${TRIAGE_SERVICE_TIER-flex}
+      LLM_FLEX_TIMEOUT_SECONDS: ${LLM_FLEX_TIMEOUT_SECONDS:-180}
       AGENT_LLM_MODEL: ${AGENT_LLM_MODEL:-}
       AGENT_PROMPT_CACHING: ${AGENT_PROMPT_CACHING:-false}
       # Required only when a model string names anthropic/; the factory raises if it is

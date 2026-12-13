@@ -86,7 +86,7 @@ structlog via `get_logger(__name__)` with request-id correlation and the OTel tr
 Auth: Clerk JWT for users, `X-Api-Key` for ops endpoints. LLM calls go through one client
 per provider on that vendor's own SDK -- `clients/openai_client.py` and
 `clients/anthropic_client.py`, both behind `BaseLLMClient` (ARX-75, replacing LiteLLM). The
-`provider/model` prefix routes the call (`provider_from_model`), so `openai/gpt-5-nano` and
+`provider/model` prefix routes the call (`provider_from_model`), so `openai/gpt-6-luna` and
 `anthropic/claude-sonnet-5` are both valid wherever a model is named and a bare id means
 OpenAI. Per-role overrides pick the client: `TRIAGE_LLM_MODEL` and `AGENT_LLM_MODEL` each
 fall back to `DEFAULT_LLM_MODEL`, so the bulk structured-output path and the chat path can sit
@@ -94,8 +94,22 @@ on different providers (`get_triage_llm_client` / `get_agent_llm_client`). `ANTH
 is required only when a model string names `anthropic/`, and the factory raises rather than
 falling back to OpenAI. Embeddings are OpenAI-only and not abstracted -- Anthropic has no
 embeddings API.
-`DEFAULT_LLM_MODEL` and `STRUCTURED_OUTPUT_MODEL` (both `openai/gpt-5-nano`) are the
-baseline the role overrides fall back to. There is no generic `get_llm_client`: every
+`DEFAULT_LLM_MODEL` and `STRUCTURED_OUTPUT_MODEL` (both `openai/gpt-6-luna`) are the
+baseline the role overrides fall back to. They were `openai/gpt-5-nano` until OpenAI shut
+that model down on 2026-12-11; every call then answered 404 `model_not_found`, and a
+production value set in Coolify overrides the compose default, so check both on a switch.
+**Usage**: every successful LLM call logs one `llm_usage` line (`clients/llm_usage.py`):
+model, operation, the service tier OpenAI actually served, prompt / cached / completion /
+reasoning tokens, latency and `cost_usd`, an estimate from `PRICES_PER_MILLION` that is None
+for a model or tier the table does not list (add a row when a model goes into use). A
+`usage_scope()` totals the calls inside it, across `asyncio.gather` tasks; triage reports its
+totals as the `llm_*` fields on `triage_classified`, with `classify_seconds`. Chat streams ask
+for `include_usage` so they are counted too. **Flex**: the triage client sends
+`service_tier="flex"` (`TRIAGE_SERVICE_TIER`; empty sends no tier), half the standard price
+and slower. A flex call refused with a 429 (no capacity; not billed) or past
+`LLM_FLEX_TIMEOUT_SECONDS` (180) is sent again at once on the standard tier, and flex then
+stays off in that process for an hour, so a bad day costs one flex timeout rather than one per
+batch; `llm_flex_fallbacks` and `llm_tiers` show it. Chat never uses flex. There is no generic `get_llm_client`: every
 consumer names its role, which is what keeps a new call site from quietly bypassing the
 override it should respect.
 
@@ -184,8 +198,10 @@ so a plain slice decided inclusion by crawl order. At the cap of 150 that ran in
 83 papers tied on 72 and nine were enqueued while 74 were dropped on list position alone.
 Watch `tie_extra` on the `triage_survivors_capped` line. A crawl that returns nothing
 reports `status=failed` rather than an empty success,
-because "nothing crawled" and "nothing qualified" must not look alike; one that stopped
-part-way reports `status=partial`. **Rate limiting**: arXiv staff describe the 429 as
+because "nothing crawled" and "nothing qualified" must not look alike; so does a crawl in
+which no paper got a verdict (every classification call failed: the 2026-12-11 backfill
+reported `completed` with 3317 papers and no verdicts when the model had been shut down);
+one that stopped part-way reports `status=partial`. **Rate limiting**: arXiv staff describe the 429 as
 server capacity, not a per-client quota, so the remedy is fewer requests and coming back
 later. `arxiv.Client`'s own retries are off (`num_retries=0`) and
 `ArxivClient._execute_date_filtered_search` owns them: on a 429/503 it waits

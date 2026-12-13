@@ -31,7 +31,7 @@ def provider_from_model(model: str) -> str:
     """Provider prefix of a `provider/model` string, defaulting to OpenAI when bare.
 
     The prefix convention predates the split into per-provider clients, so existing config
-    values such as `openai/gpt-5-nano` keep working untouched.
+    values such as `openai/gpt-6-luna` keep working untouched.
     """
     return model.split("/", 1)[0] if "/" in model else OPENAI
 
@@ -39,7 +39,7 @@ def provider_from_model(model: str) -> str:
 def model_without_prefix(model: str) -> str:
     """The provider's own model id, with any `provider/` prefix stripped.
 
-    Vendor SDKs want their bare id (`gpt-5-nano`), not the routed form.
+    Vendor SDKs want their bare id (`gpt-6-luna`), not the routed form.
     """
     return model.split("/", 1)[1] if "/" in model else model
 
