@@ -53,7 +53,7 @@ def real_llm_client() -> BaseLLMClient:
     used to sit here is gone -- `OpenAIClient` drops an unsupported `temperature` itself
     (ARX-75).
     """
-    model = os.environ.get("EVAL_LLM_MODEL", "openai/gpt-5-nano")
+    model = os.environ.get("EVAL_LLM_MODEL", "openai/gpt-6-luna")
     return _build_llm_client(model, model, False)
 
 

@@ -17,6 +17,7 @@ large and identical. It is off by default because a cache write costs more than 
 so it only pays where the prefix actually recurs.
 """
 
+import time
 from collections.abc import AsyncIterator
 from typing import Any, TypeVar
 
@@ -25,6 +26,7 @@ from openai.types.chat import ChatCompletionMessageParam
 from pydantic import BaseModel
 
 from src.clients.base_llm_client import ANTHROPIC, BaseLLMClient, model_without_prefix
+from src.clients.llm_usage import as_int, record_usage
 from src.utils.logger import get_logger, truncate
 
 log = get_logger(__name__)
@@ -100,6 +102,28 @@ class AnthropicClient(BaseLLMClient):
     def model(self) -> str:
         return self._model
 
+    @staticmethod
+    def _record(usage: Any, *, model: str, operation: str, started: float, stop: Any) -> None:
+        """Report one response's token usage (`llm_usage`).
+
+        Anthropic counts cache reads apart from `input_tokens`; they are added back here so
+        `prompt_tokens` means the same thing for both providers (cached is a subset).
+        """
+        cache_read = as_int(getattr(usage, "cache_read_input_tokens", None))
+        cache_write = as_int(getattr(usage, "cache_creation_input_tokens", None))
+        record_usage(
+            provider=ANTHROPIC,
+            model=model,
+            operation=operation,
+            service_tier="default",
+            prompt_tokens=as_int(getattr(usage, "input_tokens", None)) + cache_read + cache_write,
+            cached_tokens=cache_read,
+            completion_tokens=as_int(getattr(usage, "output_tokens", None)),
+            reasoning_tokens=0,
+            latency_seconds=time.monotonic() - started,
+            finish_reason=stop if isinstance(stop, str) else None,
+        )
+
     def _system_param(self, system: str) -> Any:
         """The system prompt, as a cacheable block when caching is on."""
         if not system:
@@ -139,8 +163,16 @@ class AnthropicClient(BaseLLMClient):
         if (system_param := self._system_param(system)) is not None:
             kwargs["system"] = system_param
 
+        started = time.monotonic()
         async with self._timeout(effective_timeout):
             response = await self._client.messages.create(**kwargs)
+        self._record(
+            response.usage,
+            model=model_to_use,
+            operation="completion",
+            started=started,
+            stop=response.stop_reason,
+        )
 
         content = "".join(block.text for block in response.content if block.type == "text")
         usage = response.usage
@@ -188,6 +220,7 @@ class AnthropicClient(BaseLLMClient):
 
         # Bounds the whole stream, matching the OpenAI client: a generation that stalls
         # halfway through is the failure that strands a chat turn.
+        started = time.monotonic()
         async with (
             self._timeout(effective_timeout),
             self._client.messages.stream(**kwargs) as stream,
@@ -195,6 +228,14 @@ class AnthropicClient(BaseLLMClient):
             async for text in stream.text_stream:
                 if text:
                     yield text
+            final = await stream.get_final_message()
+        self._record(
+            final.usage,
+            model=model_to_use,
+            operation="stream",
+            started=started,
+            stop=final.stop_reason,
+        )
 
     async def generate_structured(
         self,
@@ -235,8 +276,16 @@ class AnthropicClient(BaseLLMClient):
         if (system_param := self._system_param(system)) is not None:
             kwargs["system"] = system_param
 
+        started = time.monotonic()
         async with self._timeout(effective_timeout):
             response = await self._client.messages.create(**kwargs)
+        self._record(
+            response.usage,
+            model=model_to_use,
+            operation="structured",
+            started=started,
+            stop=response.stop_reason,
+        )
 
         payload = next(
             (

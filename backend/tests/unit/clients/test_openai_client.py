@@ -223,3 +223,111 @@ class TestGenerateStructured:
 
         kwargs = client._client.chat.completions.parse.await_args.kwargs
         assert kwargs["max_completion_tokens"] == 256
+
+
+def _usage_response(*, tier: str = "flex"):
+    """A structured response carrying real usage figures."""
+    r = MagicMock()
+    r.choices = [MagicMock()]
+    r.choices[0].message.parsed = SampleResponse(answer="yes")
+    r.choices[0].finish_reason = "stop"
+    r.usage = MagicMock(prompt_tokens=1000, completion_tokens=300)
+    r.usage.prompt_tokens_details = MagicMock(cached_tokens=200)
+    r.usage.completion_tokens_details = MagicMock(reasoning_tokens=120)
+    r.service_tier = tier
+    return r
+
+
+@pytest.mark.unit
+class TestUsageReporting:
+    async def test_structured_call_reports_tokens_and_tier(self, messages):
+        from src.clients.llm_usage import usage_scope
+
+        c = OpenAIClient(api_key="k", model="openai/gpt-6-luna")
+        c._client.chat.completions.parse = AsyncMock(return_value=_usage_response(tier="default"))
+        with usage_scope() as totals:
+            await c.generate_structured(messages, SampleResponse)
+        assert totals.calls == 1
+        assert totals.prompt_tokens == 1000
+        assert totals.cached_tokens == 200
+        assert totals.completion_tokens == 300
+        assert totals.reasoning_tokens == 120
+        assert totals.tiers == {"default": 1}
+        assert totals.unpriced_calls == 0
+
+    async def test_stream_asks_for_usage(self, client, messages):
+        async def empty():
+            return
+            yield
+
+        client._client.chat.completions.create = AsyncMock(return_value=empty())
+        _ = [t async for t in client.generate_stream(messages)]
+        kwargs = client._client.chat.completions.create.call_args.kwargs
+        assert kwargs["stream_options"] == {"include_usage": True}
+        assert "service_tier" not in kwargs
+
+
+@pytest.mark.unit
+class TestFlexTier:
+    @pytest.fixture
+    def flex_client(self):
+        return OpenAIClient(
+            api_key="k", model="openai/gpt-6-luna", service_tier="flex", flex_timeout=5.0
+        )
+
+    async def test_flex_is_requested_when_configured(self, flex_client, messages):
+        flex_client._client.chat.completions.parse = AsyncMock(return_value=_usage_response())
+        await flex_client.generate_structured(messages, SampleResponse)
+        kwargs = flex_client._client.chat.completions.parse.call_args.kwargs
+        assert kwargs["service_tier"] == "flex"
+
+    async def test_no_tier_is_sent_by_default(self, client, messages):
+        client._client.chat.completions.parse = AsyncMock(return_value=_usage_response())
+        await client.generate_structured(messages, SampleResponse)
+        assert "service_tier" not in client._client.chat.completions.parse.call_args.kwargs
+
+    async def test_a_refused_flex_call_falls_back_and_pauses_flex(self, flex_client, messages):
+        import httpx
+        import openai
+
+        from src.clients.llm_usage import usage_scope
+
+        refused = openai.RateLimitError(
+            "Resource Unavailable",
+            response=httpx.Response(429, request=httpx.Request("POST", "https://x")),
+            body=None,
+        )
+        parse = AsyncMock(
+            side_effect=[refused, _usage_response(tier="default"), _usage_response(tier="default")]
+        )
+        flex_client._client.chat.completions.parse = parse
+        with usage_scope() as totals:
+            await flex_client.generate_structured(messages, SampleResponse)
+            await flex_client.generate_structured(messages, SampleResponse)
+
+        tiers = [call.kwargs.get("service_tier") for call in parse.call_args_list]
+        # Refused on flex, sent again on standard, and the next call skips flex entirely.
+        assert tiers == ["flex", None, None]
+        assert totals.flex_fallbacks == 1
+        assert totals.tiers == {"default": 2}
+
+    async def test_a_slow_flex_call_falls_back(self, messages):
+        import asyncio
+
+        c = OpenAIClient(api_key="k", service_tier="flex", flex_timeout=0.01, timeout=5.0)
+
+        async def parse(**kwargs):
+            if kwargs.get("service_tier") == "flex":
+                await asyncio.sleep(1)
+            return _usage_response(tier="default")
+
+        c._client.chat.completions.parse = parse
+        result = await c.generate_structured(messages, SampleResponse)
+        assert result.answer == "yes"
+        assert c._flex_active() is False
+
+    async def test_other_errors_are_not_retried_on_standard(self, flex_client, messages):
+        flex_client._client.chat.completions.parse = AsyncMock(side_effect=ValueError("bad"))
+        with pytest.raises(ValueError):
+            await flex_client.generate_structured(messages, SampleResponse)
+        assert flex_client._client.chat.completions.parse.await_count == 1

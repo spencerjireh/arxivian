@@ -193,3 +193,26 @@ class TestGenerateStructured:
             [{"role": "user", "content": "q"}], SampleResponse, max_tokens=9000
         )
         assert client._client.messages.create.await_args.kwargs["max_tokens"] == 9000
+
+
+@pytest.mark.unit
+class TestUsageReporting:
+    async def test_cache_reads_count_as_prompt_tokens(self, client):
+        from src.clients.llm_usage import usage_scope
+
+        r = _message("ok")
+        r.usage = MagicMock(
+            input_tokens=100,
+            output_tokens=20,
+            cache_read_input_tokens=900,
+            cache_creation_input_tokens=0,
+        )
+        r.stop_reason = "end_turn"
+        client._client.messages.create = AsyncMock(return_value=r)
+        with usage_scope() as totals:
+            await client.generate_completion([{"role": "user", "content": "hi"}])
+        assert totals.prompt_tokens == 1000
+        assert totals.cached_tokens == 900
+        assert totals.completion_tokens == 20
+        # No Anthropic prices in the table, so the call is counted as unpriced.
+        assert totals.unpriced_calls == 1

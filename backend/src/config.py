@@ -14,13 +14,13 @@ class Settings(BaseSettings):
     postgres_url: str = "postgresql+asyncpg://user:password@localhost:5432/arxiv_rag"
 
     # LLM configuration. Model strings are "provider/model" and the prefix picks the client
-    # (`clients/base_llm_client.py::provider_from_model`), so `openai/gpt-5-nano` and
+    # (`clients/base_llm_client.py::provider_from_model`), so `openai/gpt-6-luna` and
     # `anthropic/claude-haiku-4-5-20251001` are both valid anywhere a model is named. A bare
     # id with no prefix is read as OpenAI, which keeps older values working.
-    default_llm_model: str = "openai/gpt-5-nano"
+    default_llm_model: str = "openai/gpt-6-luna"
     # Model override for structured-output calls (classify_and_route, evaluate_batch, triage).
     # None means use default_llm_model.
-    structured_output_model: str | None = "openai/gpt-5-nano"
+    structured_output_model: str | None = "openai/gpt-6-luna"
     default_temperature: float = 0.3
 
     # Per-role overrides, each falling back to default_llm_model when unset. The roles pull in
@@ -29,6 +29,10 @@ class Settings(BaseSettings):
     # paper-scoped chat re-sends the same paper context every turn and is where answer quality
     # and Anthropic prompt caching pay off. Providers can differ per role.
     triage_llm_model: str | None = None
+    # OpenAI service tier for triage calls. "flex" is half the standard price, slower, and
+    # may be refused for capacity, in which case the call falls back to the standard tier.
+    # Empty sends no tier. Chat never uses flex: a user is waiting on it.
+    triage_service_tier: str | None = "flex"
     agent_llm_model: str | None = None
     # Mark the Anthropic system prompt cacheable for the chat role. Off by default: a cache
     # write costs more than a plain read, so it only pays where the prefix actually recurs.
@@ -80,6 +84,9 @@ class Settings(BaseSettings):
     # Request Lifecycle Configuration
     agent_timeout_seconds: int = 180  # 3 minutes max per request
     llm_call_timeout_seconds: int = 60  # 1 minute per LLM call
+    # A Flex-tier call is slower by design, so it gets its own bound; past it the call is
+    # sent again on the standard tier (`clients/openai_client.py`).
+    llm_flex_timeout_seconds: int = 180
 
     # Redis
     redis_url: str = "redis://redis:6379/2"

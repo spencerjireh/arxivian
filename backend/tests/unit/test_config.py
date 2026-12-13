@@ -17,8 +17,8 @@ _CLERK = "test.clerk.accounts.dev"  # the one required field with no default
 class TestSettings:
     def test_llm_defaults(self):
         settings = Settings(clerk_domain=_CLERK)
-        assert settings.default_llm_model == "openai/gpt-5-nano"
-        assert settings.structured_output_model == "openai/gpt-5-nano"
+        assert settings.default_llm_model == "openai/gpt-6-luna"
+        assert settings.structured_output_model == "openai/gpt-6-luna"
         # Removed in Phase 3: no allowlist, no NIM provider, no checkpointer.
         for gone in ("allowed_llm_models", "nvidia_nim_api_key", "redis_checkpoint_url"):
             assert not hasattr(settings, gone)

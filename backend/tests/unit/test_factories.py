@@ -17,6 +17,8 @@ def _make_settings(**overrides):
         "triage_llm_model": None,
         "agent_llm_model": None,
         "agent_prompt_caching": False,
+        "triage_service_tier": None,
+        "llm_flex_timeout_seconds": 180,
         "openai_api_key": "oa-key",  # pragma: allowlist secret
         "anthropic_api_key": "an-key",  # pragma: allowlist secret
     }
@@ -127,6 +129,21 @@ class TestPerRoleClients:
         )
         with patch("src.factories.get_settings", return_value=settings):
             assert get_triage_llm_client()._structured_output_model == "openai/gpt-5-nano"
+
+    def test_triage_uses_the_flex_tier_and_chat_does_not(self):
+        """Triage runs in the background and can wait; a chat user cannot."""
+        settings = _make_settings(triage_service_tier="flex", llm_flex_timeout_seconds=240)
+        with patch("src.factories.get_settings", return_value=settings):
+            triage = get_triage_llm_client()
+            agent = get_agent_llm_client()
+        assert triage._service_tier == "flex"
+        assert triage._flex_timeout == 240.0
+        assert agent._service_tier is None
+
+    def test_an_empty_triage_tier_sends_none(self):
+        settings = _make_settings(triage_service_tier="")
+        with patch("src.factories.get_settings", return_value=settings):
+            assert get_triage_llm_client()._service_tier is None
 
     def test_prompt_caching_only_applies_to_anthropic(self):
         """The flag is meaningless on OpenAI and must not be passed to it."""

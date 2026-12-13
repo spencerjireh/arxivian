@@ -34,6 +34,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 
 from src.celery_app import celery_app
 from src.clients.arxiv_client import ArxivCrawlInterruptedError
+from src.clients.llm_usage import usage_scope
 from src.config import get_settings
 from src.exceptions import ArxivBlockedError
 from src.factories import get_arxiv_block_gate, get_arxiv_client, get_triage_llm_client
@@ -330,34 +331,38 @@ async def _triage(
 
     # The soft limit is raised into whichever batch is in flight. Catching it here turns
     # a wasted run into a degraded one: everything classified so far is still enqueued.
-    timed_out = False
-    try:
-        await asyncio.gather(*(classify(batch) for batch in batches))
-    except SoftTimeLimitExceeded:
-        log.error(
-            "triage_soft_time_limit",
-            batches=len(batches),
-            verdicts=len(verdicts),
-            timeout=_TRIAGE_TIMEOUT,
-        )
-        timed_out = True
-
-    # The model sometimes omits ids from a batch response: 20 of 366 in the first
-    # production run. Dropping those silently contradicts the prompt's own economics
-    # ("a false keep is far cheaper than a false drop"), so give them one more pass
-    # (ARX-70). Skipped after a soft timeout -- more calls then would reach the hard
-    # limit and lose the whole run, which is the ARX-67 failure.
-    missing = [c for c in candidates.values() if c["arxiv_id"] not in verdicts]
-    if missing and not timed_out:
+    # Every call inside the scope adds its tokens to `usage`, which `triage_classified`
+    # reports; the per-call `llm_usage` lines carry the detail.
+    with usage_scope() as usage:
+        classify_started = time.monotonic()
+        timed_out = False
         try:
-            await asyncio.gather(
-                *(classify(batch) for batch in _chunked(missing, TRIAGE_BATCH_SIZE))
-            )
+            await asyncio.gather(*(classify(batch) for batch in batches))
         except SoftTimeLimitExceeded:
-            log.error("triage_soft_time_limit", phase="reclassify", verdicts=len(verdicts))
+            log.error(
+                "triage_soft_time_limit",
+                batches=len(batches),
+                verdicts=len(verdicts),
+                timeout=_TRIAGE_TIMEOUT,
+            )
             timed_out = True
-        recovered = sum(1 for c in missing if c["arxiv_id"] in verdicts)
-        log.info("triage_reclassified", missing=len(missing), recovered=recovered)
+
+        # The model sometimes omits ids from a batch response: 20 of 366 in the first
+        # production run. Dropping those silently contradicts the prompt's own economics
+        # ("a false keep is far cheaper than a false drop"), so give them one more pass
+        # (ARX-70). Skipped after a soft timeout -- more calls then would reach the hard
+        # limit and lose the whole run, which is the ARX-67 failure.
+        missing = [c for c in candidates.values() if c["arxiv_id"] not in verdicts]
+        if missing and not timed_out:
+            try:
+                await asyncio.gather(
+                    *(classify(batch) for batch in _chunked(missing, TRIAGE_BATCH_SIZE))
+                )
+            except SoftTimeLimitExceeded:
+                log.error("triage_soft_time_limit", phase="reclassify", verdicts=len(verdicts))
+                timed_out = True
+            recovered = sum(1 for c in missing if c["arxiv_id"] in verdicts)
+            log.info("triage_reclassified", missing=len(missing), recovered=recovered)
 
     no_verdict = sum(1 for c in candidates.values() if c["arxiv_id"] not in verdicts)
 
@@ -368,6 +373,9 @@ async def _triage(
         no_verdict=no_verdict,
         concurrency=settings.triage_batch_concurrency,
         timed_out=timed_out,
+        classify_seconds=round(time.monotonic() - classify_started, 1),
+        model=llm_client.model,
+        **usage.as_log(),
     )
 
     # Select survivors, then enqueue. Separating the two passes is what lets the cap
@@ -420,10 +428,19 @@ async def _triage(
         )
         log.info("triage_paper_kept", arxiv_id=arxiv_id, task_id=det_id)
 
+    # `failed` when papers were crawled but not one got a verdict: every classification
+    # call failed (the 2026-12-11 backfill, when the model had been shut down, reported
+    # `completed` with 3317 papers and no verdicts). `partial`: the crawl stopped early, so
+    # the week is incomplete until the re-run (or a backfill) lands.
+    if not verdicts:
+        status = "failed"
+    elif interrupted is not None:
+        status = "partial"
+    else:
+        status = "completed"
     return {
-        # `partial`: the crawl stopped early, so the week is incomplete until the re-run
-        # (or a backfill) lands. The difference between a thin week and a correct one.
-        "status": "partial" if interrupted is not None else "completed",
+        "status": status,
+        "reason": "no paper got a verdict" if not verdicts else None,
         "week": week,
         "categories": categories,
         "crawled": len(crawled),
