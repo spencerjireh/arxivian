@@ -447,6 +447,12 @@ generated release notes (`release.yml`). Moving the stack between servers:
   scored (8 of 277 on 2026-12-14, logged only as `Failed to generate embeddings`).
   `utils/pdf_parser.py::clean_page_text` joins pairs, turns a lone half into U+FFFD and
   drops NUL bytes, which PostgreSQL text rejects.
+- **A chunk is capped in characters as well as words.** `ChunkingService` cuts 600-word
+  windows, but PDF text extracted without spaces (tables, formulas) makes "words" thousands
+  of characters long: 2611.28736 produced a 21813-character chunk and the embeddings API
+  answered 400 (`maximum input length is 8192 tokens`), so the paper could not be scored.
+  A window whose text passes `MAX_CHUNK_CHARS` (6000) is split into several chunks, and a
+  single word longer than the cap is cut.
 - `POST /stream` rejects unknown fields; the chat store allows one mounted panel at a time.
 - Scoring needs `TYPESAFE_API_KEY`, but the client is built only inside the task, so the API
   starts without it. An on-demand score joins the feed only at the next digest build, and
