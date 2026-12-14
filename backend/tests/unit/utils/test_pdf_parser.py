@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from src.utils.pdf_parser import PDFParser
+from src.utils.pdf_parser import PDFParser, clean_page_text
 
 
 def _make_page(text: str) -> MagicMock:
@@ -79,3 +79,35 @@ class TestNullByteStripping:
         assert len(result.sections) == 2
         for section in result.sections:
             assert "\x00" not in section["content"]
+
+
+class TestCleanPageText:
+    """Text with UTF-16 surrogates could not be sent to the embeddings API (2026-12-14)."""
+
+    def test_a_lone_surrogate_becomes_a_replacement_character(self):
+        cleaned = clean_page_text("x = \ud835 y")
+
+        assert cleaned == "x = " + chr(0xFFFD) + " y"
+        cleaned.encode("utf-8")  # would raise before the fix
+
+    def test_a_split_pair_is_joined_back_into_its_character(self):
+        assert clean_page_text(chr(0xD835) + chr(0xDC61)) == chr(0x1D461)
+
+    def test_ordinary_text_and_real_characters_are_unchanged(self):
+        text = "Rollout " + chr(0x2013) + " " + chr(0x1D461) + " caf" + chr(0xE9)
+
+        assert clean_page_text(text) == text
+
+    def test_null_bytes_are_removed(self):
+        assert clean_page_text("a\x00b") == "ab"
+
+    async def test_parsed_pages_are_cleaned(self, parser: PDFParser):
+        page = MagicMock()
+        page.extract_text.return_value = "lone \ud835 half"
+        reader = MagicMock(pages=[page])
+
+        with patch("pypdf.PdfReader", return_value=reader):
+            parsed = await parser.parse_pdf("/x.pdf", arxiv_id="2611.29156")
+
+        parsed.raw_text.encode("utf-8")
+        parsed.sections[0]["content"].encode("utf-8")
