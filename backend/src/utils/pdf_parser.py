@@ -16,6 +16,20 @@ class ParsedDocument:
     metadata: dict
 
 
+def clean_page_text(text: str) -> str:
+    """Make extracted text safe to store and to send as JSON.
+
+    pypdf can return NUL bytes, which PostgreSQL text rejects, and UTF-16 surrogates, which
+    UTF-8 cannot encode: a math alphanumeric symbol such as U+1D461 sometimes comes back as
+    its two halves, and sometimes as one half alone. A lone half made the embeddings request
+    fail before it was sent (`'utf-8' codec can't encode character '\\ud835'`), so 8 of 277
+    papers re-scored on 2026-12-14 could not be scored. A pair is joined back into its
+    character; a lone half becomes U+FFFD.
+    """
+    text = text.replace("\x00", "")
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
 class PDFParser:
     """Parser for extracting text and structure from PDFs."""
 
@@ -66,7 +80,7 @@ class PDFParser:
             # Extract text from all pages
             for page_num, page in enumerate(reader.pages, start=1):
                 page_text = page.extract_text()
-                page_text = page_text.replace("\x00", "")
+                page_text = clean_page_text(page_text)
                 raw_text += page_text + "\n\n"
 
                 # Simple section detection (in production, use Docling)
