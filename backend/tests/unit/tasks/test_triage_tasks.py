@@ -98,6 +98,7 @@ def _run_triage(crawl, batch_results, triage_settings, task_kwargs=None, probe_b
     mock_llm.generate_structured = mock_generate
 
     mock_apply_async = Mock(return_value=Mock(id="stage2-id"))
+    store = AsyncMock(side_effect=lambda papers: len(papers))
     gate = probe_block if isinstance(probe_block, Mock) else _mock_gate(probe_block)
 
     with (
@@ -106,6 +107,7 @@ def _run_triage(crawl, batch_results, triage_settings, task_kwargs=None, probe_b
         patch("src.tasks.triage_tasks.get_triage_llm_client", return_value=mock_llm),
         patch("src.tasks.triage_tasks.get_settings", return_value=triage_settings),
         patch("src.tasks.triage_tasks.score_paper_task") as mock_score_task,
+        patch("src.tasks.triage_tasks._store_survivor_metadata", store),
         patch.object(triage_new_papers_task, "apply_async") as rerun_apply_async,
     ):
         mock_score_task.apply_async = mock_apply_async
@@ -119,7 +121,63 @@ def _run_triage(crawl, batch_results, triage_settings, task_kwargs=None, probe_b
     _run_triage.arxiv = mock_arxiv
     _run_triage.gate = gate
     _run_triage.rerun = rerun_apply_async
+    _run_triage.store = store
     return result, mock_apply_async, mock_generate
+
+
+class TestSurvivorMetadata:
+    """Triage writes each survivor's metadata so Stage 2 does not look it up on arXiv."""
+
+    def test_only_survivors_are_stored(self, triage_settings):
+        papers = [_paper("2401.001"), _paper("2401.002"), _paper("2401.003")]
+        batch = TriageBatchResult(
+            results=[
+                _verdict("2401.001", True),
+                _verdict("2401.002", False),
+                _verdict("2401.003", True),
+            ]
+        )
+
+        _run_triage({"cs.LG": papers}, [batch], triage_settings)
+
+        stored = _run_triage.store.await_args.args[0]
+        assert sorted(p.arxiv_id for p in stored) == ["2401.001", "2401.003"]
+
+    async def test_rows_are_metadata_only_and_committed(self):
+        from src.tasks.triage_tasks import _store_survivor_metadata
+
+        paper = SimpleNamespace(
+            arxiv_id="2611.20537",
+            title="T",
+            authors=["A"],
+            abstract="B",
+            categories=["cs.LG"],
+            published_date=None,
+            pdf_url=None,
+        )
+        session = AsyncMock()
+        factory = MagicMock()
+        factory.return_value.__aenter__ = AsyncMock(return_value=session)
+        factory.return_value.__aexit__ = AsyncMock(return_value=False)
+        repo = Mock(create_if_absent=AsyncMock())
+
+        with (
+            patch("src.tasks.triage_tasks.AsyncSessionLocal", factory),
+            patch("src.tasks.triage_tasks.PaperRepository", return_value=repo),
+        ):
+            assert await _store_survivor_metadata([paper]) == 1
+
+        row = repo.create_if_absent.await_args.args[0]
+        assert row["pdf_processed"] is False
+        assert row["pdf_url"] == "https://arxiv.org/pdf/2611.20537"
+        session.commit.assert_awaited_once()
+
+    async def test_a_database_failure_is_logged_not_raised(self):
+        from src.tasks.triage_tasks import _store_survivor_metadata
+
+        factory = MagicMock(side_effect=RuntimeError("db down"))
+        with patch("src.tasks.triage_tasks.AsyncSessionLocal", factory):
+            assert await _store_survivor_metadata([_paper("2611.1")]) == 0
 
 
 class TestTriageNewPapersTask:
@@ -922,6 +980,55 @@ class TestScorePaperTask:
         retry.assert_called_once()
         assert retry.call_args.kwargs["countdown"] == countdown
         assert retry.call_args.kwargs["exc"] is error
+
+    def test_an_arxiv_rate_limit_retries_after_the_cooldown(self):
+        from celery.exceptions import Retry
+
+        from src.exceptions import ArxivRateLimitedError
+        from src.tasks import score_tasks
+
+        error = ArxivRateLimitedError("429", retry_after=300)
+        score_tasks.score_paper_task.push_request(id="test-task-id", retries=3)
+        try:
+            with (
+                patch.object(score_tasks, "_run", AsyncMock(side_effect=error)),
+                patch.object(score_tasks, "release_ondemand_lock") as release,
+                patch.object(score_tasks.score_paper_task, "retry", side_effect=Retry()) as retry,
+            ):
+                with pytest.raises(Retry):
+                    score_tasks.score_paper_task.run(arxiv_id="2401.001")
+        finally:
+            score_tasks.score_paper_task.pop_request()
+
+        countdown = retry.call_args.kwargs["countdown"]
+        assert 300 <= countdown <= 300 + score_tasks.ARXIV_COOLDOWN_RETRY_SPREAD_SECONDS
+        # Past the ordinary max_retries of 3: waiting sends nothing to arXiv.
+        assert (
+            retry.call_args.kwargs["max_retries"] == score_tasks.ARXIV_RATE_LIMIT_MAX_TASK_RETRIES
+        )
+        release.assert_not_called()
+
+    def test_an_arxiv_rate_limit_gives_up_after_its_own_limit(self):
+        from src.exceptions import ArxivRateLimitedError
+        from src.tasks import score_tasks
+
+        error = ArxivRateLimitedError("429", retry_after=300)
+        score_tasks.score_paper_task.push_request(
+            id="test-task-id", retries=score_tasks.ARXIV_RATE_LIMIT_MAX_TASK_RETRIES
+        )
+        try:
+            with (
+                patch.object(score_tasks, "_run", AsyncMock(side_effect=error)),
+                patch.object(score_tasks, "release_ondemand_lock") as release,
+                patch.object(score_tasks.score_paper_task, "retry") as retry,
+            ):
+                with pytest.raises(ArxivRateLimitedError):
+                    score_tasks.score_paper_task.run(arxiv_id="2401.001")
+        finally:
+            score_tasks.score_paper_task.pop_request()
+
+        retry.assert_not_called()
+        release.assert_called_once_with("2401.001")
 
     def test_autoretry_only_for_transient_errors(self):
         from src.exceptions import ScoringError, TypeSafeConnectionError

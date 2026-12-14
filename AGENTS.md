@@ -233,7 +233,20 @@ days after each refused probe, then every 7. The probe is exactly one request; i
 week was missed it is the first page of that week's crawl, which continues when arXiv
 answers. An answer clears the record. Triage reports `status=blocked` meanwhile),
 `score_tasks` (Stage 2; retries only on no-full-text / TypeSafe transient errors, honors
-`retry_after`), `digest_tasks` (**nightly**, because the feed reads nothing but
+`retry_after`. **It does not look survivors up on arXiv**: triage writes a metadata-only
+`papers` row for every survivor before enqueueing it (`_store_survivor_metadata`,
+`triage_metadata_stored`), and `IngestService.ingest_by_ids` reads title, dates and PDF URL
+from the row, sending one id_list request only for ids with no row. Before this every
+survivor was looked up on its own and each refused lookup retried within seconds: 3573
+requests in 2.5 hours on 2026-12-14, 3478 of them 429, and 277 of 422 survivors never
+scored. **Cooldown**: a 429/503 anywhere -- an id lookup, a PDF download, a crawl page --
+sets `arxiv:cooldown` in Redis for `ARXIV_COOLDOWN_SECONDS` (300), and until it expires no
+process sends an id lookup or a PDF download (`ArxivRateLimitedError`, no request sent; the
+read path answers 503). Those two paths never retry a 429 in place; other transient errors
+retry 10 then 20s apart. The crawl ignores the cooldown and keeps its own backoff. A
+scoring task that meets one retries after the cooldown plus up to 600s of spread, up to 8
+times, outside the ordinary `max_retries` of 3, since waiting sends nothing),
+`digest_tasks` (**nightly**, because the feed reads nothing but
 `digest.ranking` and a weekly build hid everything Stage 2 finished after it -- ARX-67; the
 upsert makes re-running it safe. A digest keyed on a Monday holds the gate-passing papers **published in the
 Monday-to-Sunday week before it**, the week triage crawls that Tuesday. Membership follows

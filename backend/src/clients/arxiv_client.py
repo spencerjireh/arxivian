@@ -21,7 +21,7 @@ from tenacity import (
     wait_exponential,
 )
 
-from src.exceptions import ArxivAPIError, ArxivBlockedError
+from src.exceptions import ArxivAPIError, ArxivBlockedError, ArxivRateLimitedError
 from src.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -60,24 +60,43 @@ def _is_blocked(exc: BaseException) -> bool:
     return isinstance(exc, arxiv.HTTPError) and exc.status == _BLOCKED_STATUS
 
 
+def _is_rate_limited(exc: BaseException) -> bool:
+    """A 429/503 from the search API (arxiv.HTTPError) or the PDF host (httpx)."""
+    if isinstance(exc, arxiv.HTTPError):
+        return exc.status in _RATE_LIMIT_STATUSES
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in _RATE_LIMIT_STATUSES
+    return False
+
+
 def _retryable_search_error(exc: BaseException) -> bool:
-    """tenacity predicate for the non-crawl search path: transient failures, never a 403."""
-    return not _is_blocked(exc) and isinstance(
-        exc,
-        (
-            arxiv.HTTPError,
-            arxiv.UnexpectedEmptyPageError,
-            requests.exceptions.ConnectionError,
-            ConnectionError,
-            TimeoutError,
-        ),
+    """tenacity predicate for the non-crawl search path: transient failures only.
+
+    Never a 403 (the terms) and never a 429/503: a rate limit starts the shared cooldown
+    instead. Stage 2 used to retry a refused id lookup twice within seconds, and with every
+    survivor doing so it sent 3573 requests in 2.5 hours, 3478 of them refused (2026-12-14).
+    """
+    return (
+        not _is_blocked(exc)
+        and not _is_rate_limited(exc)
+        and isinstance(
+            exc,
+            (
+                arxiv.HTTPError,
+                arxiv.UnexpectedEmptyPageError,
+                requests.exceptions.ConnectionError,
+                ConnectionError,
+                TimeoutError,
+            ),
+        )
     )
 
 
 def _retryable_pdf_error(exc: BaseException) -> bool:
-    """tenacity predicate for PDF downloads: the same errors as before, minus a 403."""
+    """tenacity predicate for PDF downloads: the same errors as before, minus a 403 and a
+    429/503 (which start the shared cooldown instead)."""
     if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code != _BLOCKED_STATUS
+        return exc.response.status_code != _BLOCKED_STATUS and not _is_rate_limited(exc)
     return isinstance(exc, (httpx.TimeoutException, httpx.ConnectError))
 
 
@@ -151,6 +170,30 @@ class ArxivPaper:
         self.pdf_url = entry.pdf_url
         self.updated_date = entry.updated
 
+    @classmethod
+    def from_fields(
+        cls,
+        *,
+        arxiv_id: str,
+        title: str,
+        authors: list[str],
+        abstract: str,
+        categories: list[str],
+        published_date: datetime,
+        pdf_url: str,
+    ) -> "ArxivPaper":
+        """Build one from metadata already stored (a `papers` row), without an API call."""
+        paper = cls.__new__(cls)
+        paper.arxiv_id = arxiv_id
+        paper.title = title
+        paper.authors = list(authors)
+        paper.abstract = abstract
+        paper.categories = list(categories)
+        paper.published_date = published_date
+        paper.pdf_url = pdf_url
+        paper.updated_date = published_date
+        return paper
+
 
 class ArxivCrawlInterruptedError(ArxivAPIError):
     """A date-filtered crawl gave up part-way; carries what it had fetched.
@@ -207,6 +250,7 @@ class ArxivClient:
         page_size: int = 100,
         user_agent: str = "",
         block_gate: "ArxivBlockGate | None" = None,
+        cooldown_seconds: float = 300.0,
     ):
         """
         Initialize arXiv client.
@@ -222,8 +266,11 @@ class ArxivClient:
             user_agent: Sent as `User-Agent` on every API and PDF request when non-empty
             block_gate: Shared 403 record. With one, no request is sent while a block is
                 on record and a 403 is written to it; without one (tests) nothing is gated
+            cooldown_seconds: Shared pause after a 429/503, during which no id lookup or
+                PDF download is sent (`arxiv_block.COOLDOWN_KEY`)
         """
         self.block_gate = block_gate
+        self.cooldown_seconds = cooldown_seconds
         self.user_agent = user_agent
         self.rate_limit_delay = rate_limit_delay
         self.rate_limit_max_retries = rate_limit_max_retries
@@ -250,6 +297,22 @@ class ArxivClient:
         """Raise ArxivBlockedError instead of sending while a 403 is on record."""
         if self.block_gate is not None:
             await self.block_gate.check()
+
+    async def _check_cooldown(self) -> None:
+        """Raise ArxivRateLimitedError instead of sending while a 429 cooldown runs."""
+        if self.block_gate is None:
+            return
+        remaining = await self.block_gate.cooldown_remaining()
+        if remaining > 0:
+            raise ArxivRateLimitedError(
+                message="arXiv rate limit cooldown running; no request sent",
+                retry_after=remaining,
+                details={"reason": "cooldown"},
+            )
+
+    async def _start_cooldown(self) -> None:
+        if self.block_gate is not None:
+            await self.block_gate.start_cooldown(self.cooldown_seconds)
 
     async def _record_block(self) -> None:
         if self.block_gate is not None:
@@ -289,7 +352,7 @@ class ArxivClient:
 
     @retry(
         stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
+        wait=wait_exponential(multiplier=_TRANSIENT_RETRY_BASE_SECONDS, min=10, max=40),
         retry=retry_if_exception(_retryable_search_error),
         before_sleep=before_sleep_log(_tenacity_logger, logging.WARNING),
         reraise=True,
@@ -327,10 +390,18 @@ class ArxivClient:
             ArxivAPIError: If search fails after all retries
         """
         await self._check_gate()
+        await self._check_cooldown()
         loop = asyncio.get_running_loop()
         try:
             return await loop.run_in_executor(None, self._execute_search_sync, search)
         except Exception as e:
+            if _is_rate_limited(e):
+                await self._start_cooldown()
+                raise ArxivRateLimitedError(
+                    message=f"arXiv rate limited the search: {e!s}",
+                    retry_after=self.cooldown_seconds,
+                    details={"query": str(search.query)},
+                ) from e
             if _is_blocked(e):
                 await self._record_block()
                 raise ArxivBlockedError(
@@ -476,6 +547,9 @@ class ArxivClient:
                     await self._record_block()
                 elif status in _RATE_LIMIT_STATUSES:
                     gave_up = "rate_limit_retries_spent"
+                    # The crawl waits out its own backoff; the cooldown holds Stage 2 and
+                    # the read path off meanwhile.
+                    await self._start_cooldown()
                     if rate_limit_retries < max_rate_limit_retries:
                         wait = self._rate_limit_wait(rate_limit_retries)
                         rate_limit_retries += 1
@@ -778,6 +852,7 @@ class ArxivClient:
             ArxivAPIError: If download fails after retries
         """
         await self._check_gate()
+        await self._check_cooldown()
         Path(save_path).parent.mkdir(parents=True, exist_ok=True)
 
         log.debug("downloading pdf", url=pdf_url)
@@ -805,6 +880,13 @@ class ArxivClient:
             log.debug("pdf downloaded", path=save_path, size_kb=len(content) // 1024)
             return save_path
         except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.ConnectError) as e:
+            if _is_rate_limited(e):
+                await self._start_cooldown()
+                raise ArxivRateLimitedError(
+                    message=f"arXiv rate limited the PDF download: {e!s}",
+                    retry_after=self.cooldown_seconds,
+                    details={"url": pdf_url},
+                ) from e
             raise ArxivAPIError(
                 message=f"PDF download failed after retries: {e!s}",
                 details={"url": pdf_url, "error_type": type(e).__name__},

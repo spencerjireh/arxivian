@@ -11,6 +11,7 @@ from sqlalchemy.exc import OperationalError
 from src.clients.arxiv_client import ArxivClient, ArxivPaper
 from src.clients.embeddings_client import EmbeddingsClient
 from src.exceptions import (
+    ArxivRateLimitedError,
     EmbeddingServiceError,
     InsufficientChunksError,
     PDFProcessingError,
@@ -205,6 +206,8 @@ class IngestService:
             try:
                 await self.arxiv_client.download_pdf(pdf_url=paper_meta.pdf_url, save_path=pdf_path)
                 log.debug("pdf downloaded", arxiv_id=arxiv_id)
+            except ArxivRateLimitedError:
+                raise
             except Exception as e:
                 raise PDFProcessingError(arxiv_id=arxiv_id, stage="download", message=str(e)) from e
 
@@ -324,12 +327,22 @@ class IngestService:
         """
         Ingest specific papers by arXiv ID.
 
+        Metadata comes from the `papers` row when one exists (triage writes one for every
+        survivor before enqueueing it, the public score endpoint for a paper it looked up),
+        so only ids with no row are looked up on arXiv, all in one request. Stage 2 used to
+        look every survivor up one by one, and each refused lookup was retried within
+        seconds: 3573 requests to the search API in 2.5 hours on 2026-12-14.
+
         Args:
             arxiv_ids: List of arXiv paper IDs
             force_reprocess: Re-process existing papers
 
         Returns:
             IngestResponse with processing summary
+
+        Raises:
+            ArxivRateLimitedError: arXiv refused with a 429/503, or its cooldown is running.
+                Raised rather than reported, so the caller can come back after it.
         """
         start_time = time()
         log.info("ingest by ids started", count=len(arxiv_ids), force_reprocess=force_reprocess)
@@ -341,7 +354,7 @@ class IngestService:
         paper_results: list[PaperResult] = []
 
         try:
-            papers = await self.arxiv_client.get_papers_by_ids(arxiv_ids)
+            papers = await self._metadata_for(arxiv_ids)
             papers_fetched = len(papers)
 
             for paper_meta in papers:
@@ -351,6 +364,8 @@ class IngestService:
                         papers_processed += 1
                         chunks_created += result.chunks_created
                         paper_results.append(result)
+                except ArxivRateLimitedError:
+                    raise
                 except Exception as e:
                     log.warning(
                         "paper processing failed",
@@ -359,6 +374,8 @@ class IngestService:
                     )
                     errors.append(PaperError(arxiv_id=paper_meta.arxiv_id, error=str(e)))
 
+        except ArxivRateLimitedError:
+            raise
         except Exception as e:
             log.error("ingest by ids failed", error=str(e))
             return IngestResponse(
@@ -389,3 +406,37 @@ class IngestService:
             errors=errors,
             papers=paper_results,
         )
+
+    async def _metadata_for(self, arxiv_ids: list[str]) -> list[ArxivPaper]:
+        """Metadata for each id: from its `papers` row when it has one, else from arXiv.
+
+        A fully processed row is still returned; `_process_single_paper` skips it. Ids with
+        no usable row go to arXiv in a single id_list request; when every id has a row,
+        nothing is sent.
+        """
+        stored: list[ArxivPaper] = []
+        missing: list[str] = []
+        for arxiv_id in arxiv_ids:
+            row = await self.paper_repository.get_by_arxiv_id(arxiv_id)
+            if row is None or not row.pdf_url or not row.title or row.published_date is None:
+                missing.append(arxiv_id)
+                continue
+            stored.append(
+                ArxivPaper.from_fields(
+                    arxiv_id=str(row.arxiv_id),
+                    title=str(row.title),
+                    authors=list(row.authors or []),
+                    abstract=str(row.abstract or ""),
+                    categories=list(row.categories or []),
+                    published_date=row.published_date,
+                    pdf_url=str(row.pdf_url),
+                )
+            )
+        fetched = await self.arxiv_client.get_papers_by_ids(missing) if missing else []
+        log.info(
+            "ingest metadata resolved",
+            requested=len(arxiv_ids),
+            from_db=len(stored),
+            looked_up=len(missing),
+        )
+        return stored + fetched
