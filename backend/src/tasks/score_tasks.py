@@ -10,9 +10,14 @@ Retry policy (ARX-16 / ARX-25): no blanket autoretry. `ScoringError` (no usable 
 text -- the way an arXiv 429 or PDF failure during ingest surfaces) and TypeSafe
 connection errors autoretry with a long jittered backoff (120 s factor, 600 s cap) so a
 rate-limit cannot snowball across the survivor fan-out. A TypeSafe 429 retries after the
-server's `retry_after` (at least 60 s). Any other error fails the task.
+server's `retry_after` (at least 60 s). An arXiv 429 during ingest, or the shared cooldown
+one starts (`ArxivRateLimitedError`), retries after the cooldown plus a spread of up to
+`ARXIV_COOLDOWN_RETRY_SPREAD_SECONDS`, up to `ARXIV_RATE_LIMIT_MAX_TASK_RETRIES` times: no
+request is sent while it waits, so the extra attempts cost nothing at arXiv. Any other
+error fails the task.
 """
 
+import random
 from datetime import date
 from functools import lru_cache
 from typing import Any
@@ -24,7 +29,12 @@ from langgraph.graph.state import CompiledStateGraph
 from src.celery_app import celery_app
 from src.config import get_settings
 from src.database import AsyncSessionLocal
-from src.exceptions import ScoringError, TypeSafeConnectionError, TypeSafeRateLimitError
+from src.exceptions import (
+    ArxivRateLimitedError,
+    ScoringError,
+    TypeSafeConnectionError,
+    TypeSafeRateLimitError,
+)
 from src.factories import get_scoring_context
 from src.services.scoring_service.scoring_graph_builder import build_scoring_graph
 from src.services.scoring_service.state import RUBRIC_VERSION
@@ -92,6 +102,12 @@ async def _run(arxiv_id: str) -> dict[str, Any]:
 
 # Minimum wait before retrying a TypeSafe rate limit when the server sends no Retry-After.
 RATE_LIMIT_MIN_COUNTDOWN_SECONDS = 60
+# After an arXiv rate limit: the cooldown's remaining seconds plus up to this much, so the
+# survivors waiting on it come back spread out rather than together.
+ARXIV_COOLDOWN_RETRY_SPREAD_SECONDS = 600
+# Retries allowed for arXiv rate limits. Higher than `max_retries` because a cooldown
+# retry sends nothing until the cooldown is over.
+ARXIV_RATE_LIMIT_MAX_TASK_RETRIES = 8
 
 
 @celery_app.task(
@@ -131,6 +147,21 @@ def score_paper_task(self, arxiv_id: str) -> dict[str, Any]:
         )
         # Keep the on-demand lock: the retry is the same task, polls must not enqueue another.
         raise self.retry(exc=e, countdown=countdown) from e
+    except ArxivRateLimitedError as e:
+        countdown = int(e.retry_after) + random.randint(0, ARXIV_COOLDOWN_RETRY_SPREAD_SECONDS)
+        log.warning(
+            "score_paper_arxiv_rate_limited",
+            task_id=self.request.id,
+            arxiv_id=arxiv_id,
+            countdown=countdown,
+            retries=self.request.retries,
+        )
+        if self.request.retries >= ARXIV_RATE_LIMIT_MAX_TASK_RETRIES:
+            release_ondemand_lock(arxiv_id)
+            raise
+        raise self.retry(
+            exc=e, countdown=countdown, max_retries=ARXIV_RATE_LIMIT_MAX_TASK_RETRIES
+        ) from e
     except Exception:
         release_ondemand_lock(arxiv_id)
         raise

@@ -2,12 +2,18 @@
 
 import uuid
 from contextlib import asynccontextmanager
-from unittest.mock import Mock
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy.exc import OperationalError
 
-from src.exceptions import EmbeddingServiceError, InsufficientChunksError, PDFProcessingError
+from src.exceptions import (
+    ArxivRateLimitedError,
+    EmbeddingServiceError,
+    InsufficientChunksError,
+    PDFProcessingError,
+)
 from src.services.ingest_service import IngestRequest, IngestService
 
 TEST_USER_ID = str(uuid.uuid4())
@@ -102,6 +108,67 @@ class TestIngestByIds:
         assert response.status == "failed"
         assert len(response.errors) > 0
         assert "API error" in str(response.errors[0])
+
+    @staticmethod
+    def _row(arxiv_id: str, *, processed: bool = False) -> Mock:
+        row = Mock()
+        row.arxiv_id = arxiv_id
+        row.title = "Stored title"
+        row.authors = ["A"]
+        row.abstract = "Stored abstract"
+        row.categories = ["cs.LG"]
+        row.published_date = datetime(2026, 11, 17, tzinfo=UTC)
+        row.pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
+        row.pdf_processed = processed
+        return row
+
+    @pytest.mark.asyncio
+    async def test_a_stored_row_is_not_looked_up_on_arxiv(
+        self, ingest_service, mock_arxiv_client, mock_paper_repository
+    ):
+        """Triage writes a metadata row per survivor; Stage 2 must not ask arXiv again."""
+        mock_paper_repository.get_by_arxiv_id.return_value = self._row("2611.20537")
+        ingest_service._process_single_paper = AsyncMock(return_value=None)
+
+        await ingest_service.ingest_by_ids(["2611.20537"])
+
+        mock_arxiv_client.get_papers_by_ids.assert_not_awaited()
+        meta = ingest_service._process_single_paper.await_args.args[0]
+        assert meta.arxiv_id == "2611.20537"
+        assert meta.pdf_url == "https://arxiv.org/pdf/2611.20537"
+        assert meta.title == "Stored title"
+
+    @pytest.mark.asyncio
+    async def test_only_ids_without_a_row_are_looked_up_in_one_request(
+        self, ingest_service, mock_arxiv_client, mock_paper_repository
+    ):
+        rows = {"2611.00001": self._row("2611.00001")}
+        mock_paper_repository.get_by_arxiv_id.side_effect = lambda i: rows.get(i)
+        ingest_service._process_single_paper = AsyncMock(return_value=None)
+
+        await ingest_service.ingest_by_ids(["2611.00001", "2611.00002", "2611.00003"])
+
+        mock_arxiv_client.get_papers_by_ids.assert_awaited_once_with(["2611.00002", "2611.00003"])
+
+    @pytest.mark.asyncio
+    async def test_a_rate_limit_is_raised_not_reported(self, ingest_service, mock_arxiv_client):
+        """The scoring task waits out the cooldown only if it sees the rate limit."""
+        mock_arxiv_client.get_papers_by_ids.side_effect = ArxivRateLimitedError(
+            "429", retry_after=300
+        )
+
+        with pytest.raises(ArxivRateLimitedError):
+            await ingest_service.ingest_by_ids(["2611.20537"])
+
+    @pytest.mark.asyncio
+    async def test_a_pdf_rate_limit_is_raised_not_reported(
+        self, ingest_service, mock_arxiv_client, mock_paper_repository
+    ):
+        mock_paper_repository.get_by_arxiv_id.return_value = self._row("2611.20537")
+        mock_arxiv_client.download_pdf.side_effect = ArxivRateLimitedError("429", retry_after=300)
+
+        with pytest.raises(ArxivRateLimitedError):
+            await ingest_service.ingest_by_ids(["2611.20537"])
 
 
 class TestProcessSinglePaper:

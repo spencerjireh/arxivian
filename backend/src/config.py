@@ -169,6 +169,10 @@ class Settings(BaseSettings):
     arxiv_rate_limit_max_retries: int = 4
     arxiv_rate_limit_backoff_seconds: float = 30.0
     arxiv_rate_limit_backoff_max_seconds: float = 300.0
+    # A 429/503 anywhere starts a shared cooldown this long: until it ends no worker sends
+    # an id lookup or a PDF download (the crawl keeps its own backoff above). Stage 2 used
+    # to retry each refused lookup within seconds, 3573 requests in 2.5h on 2026-12-14.
+    arxiv_cooldown_seconds: int = 300
     # Wall-clock budget for the whole crawl phase of triage.
     # No backoff starts if it would end past this and no page is read after it, which
     # is what keeps a rate-limited crawl from eating the classification phase's share of

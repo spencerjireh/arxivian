@@ -36,8 +36,10 @@ from src.celery_app import celery_app
 from src.clients.arxiv_client import ArxivCrawlInterruptedError
 from src.clients.llm_usage import usage_scope
 from src.config import get_settings
+from src.database import AsyncSessionLocal
 from src.exceptions import ArxivBlockedError
 from src.factories import get_arxiv_block_gate, get_arxiv_client, get_triage_llm_client
+from src.repositories.paper_repository import PaperRepository
 from src.services.scoring_service.triage import (
     TriageBatchResult,
     TriageResult,
@@ -128,6 +130,42 @@ def _chunked(items: Sequence[Any], size: int) -> list[Sequence[Any]]:
 
 
 _TRIAGE_TIMEOUT = get_settings().triage_task_timeout
+
+
+async def _store_survivor_metadata(papers: Sequence[Any]) -> int:
+    """Write a metadata-only `papers` row for each survivor that has none.
+
+    Stage 2 then reads the title, dates and PDF URL from the row instead of looking each
+    paper up on arXiv again, which on 2026-12-14 was 3573 search requests in 2.5 hours for
+    422 survivors. The row is `pdf_processed=False`, the same shape the public score
+    endpoint writes, and ingest fills it in place. An existing row is left alone. A failure
+    here only costs Stage 2 the lookup it would have made anyway, so it is logged, not
+    raised.
+    """
+    if not papers:
+        return 0
+    try:
+        async with AsyncSessionLocal() as session:
+            repo = PaperRepository(session)
+            for paper in papers:
+                await repo.create_if_absent(
+                    {
+                        "arxiv_id": paper.arxiv_id,
+                        "title": paper.title,
+                        "authors": paper.authors,
+                        "abstract": paper.abstract,
+                        "categories": paper.categories,
+                        "published_date": paper.published_date,
+                        "pdf_url": paper.pdf_url or f"https://arxiv.org/pdf/{paper.arxiv_id}",
+                        "pdf_processed": False,
+                        "ingested_by": None,
+                    }
+                )
+            await session.commit()
+    except Exception as e:
+        log.warning("triage_metadata_store_failed", count=len(papers), error=str(e))
+        return 0
+    return len(papers)
 
 
 def _stopped(status: str, reason: str, week: str, categories: list[str]) -> dict[str, Any]:
@@ -260,9 +298,11 @@ async def _triage(
     # crawl whose page boundary moved. `category` is the first of the paper's categories
     # that we asked for (arXiv lists the primary first).
     candidates: dict[str, dict[str, Any]] = {}
+    paper_by_id: dict[str, Any] = {}
     for paper in papers:
         if paper.arxiv_id in candidates:
             continue
+        paper_by_id[paper.arxiv_id] = paper
         category = next((c for c in paper.categories if c in categories), categories[0])
         candidates[paper.arxiv_id] = {
             "arxiv_id": paper.arxiv_id,
@@ -413,6 +453,11 @@ async def _triage(
             tie_extra=len(keepers) - settings.triage_max_survivors,
             boundary_score=keepers[-1][0] if keepers else None,
         )
+
+    stored = await _store_survivor_metadata(
+        [paper_by_id[c["arxiv_id"]] for _, c in keepers if c["arxiv_id"] in paper_by_id]
+    )
+    log.info("triage_metadata_stored", stored=stored, survivors=len(keepers))
 
     enqueued: list[dict[str, str]] = []
     for _, candidate in keepers:
