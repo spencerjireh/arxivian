@@ -7,6 +7,10 @@ when `next_probe_at` passes: 1 day after the 403, then 2 and 4 days after each r
 probe, then every 7. A probe that is answered clears the record.
 
 Any Redis failure reads as "blocked": not knowing is not permission to send.
+
+The same store holds a short **cooldown** after a 429/503 (`COOLDOWN_KEY`, a TTL key). Until
+it expires no process sends an id lookup or a PDF download, so a rate limit is answered by
+every worker going quiet rather than each one retrying on its own schedule.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ log = get_logger(__name__)
 
 BLOCK_KEY = "arxiv:block"
 PROBE_LOCK_KEY = "arxiv:block:probe"
+COOLDOWN_KEY = "arxiv:cooldown"
 DAY_SECONDS = 86400
 # Days until the next probe, indexed by probes already refused; the last value repeats.
 PROBE_GAPS_DAYS: tuple[int, ...] = (1, 2, 4, 7)
@@ -172,3 +177,25 @@ class ArxivBlockGate:
         """arXiv answered: remove the record so every caller may send again."""
         await self._client().delete(BLOCK_KEY, PROBE_LOCK_KEY)
         log.info("arxiv_block_cleared")
+
+    async def start_cooldown(self, seconds: float) -> None:
+        """A 429/503 was seen: hold id lookups and PDF downloads off for `seconds`.
+
+        A later 429 restarts the full period; that is the point, since arXiv is still
+        refusing. Best effort: a Redis failure is logged and the caller raises anyway.
+        """
+        try:
+            await self._client().set(COOLDOWN_KEY, "1", ex=max(1, int(seconds)))
+            log.warning("arxiv_cooldown_started", seconds=int(seconds))
+        except (RedisError, OSError) as exc:
+            log.error("arxiv_cooldown_record_failed", error=str(exc))
+
+    async def cooldown_remaining(self) -> float:
+        """Seconds left on the cooldown, 0 when none. Redis being unreachable reads as 0:
+        `check()` has already refused to send in that case."""
+        try:
+            ttl = await self._client().ttl(COOLDOWN_KEY)
+        except (RedisError, OSError) as exc:
+            log.error("arxiv_cooldown_state_unavailable", error=str(exc))
+            return 0.0
+        return float(ttl) if ttl and ttl > 0 else 0.0

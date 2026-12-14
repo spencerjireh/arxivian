@@ -8,6 +8,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from src.clients import arxiv_block
 from src.clients.arxiv_block import (
     BLOCK_KEY,
+    COOLDOWN_KEY,
     DAY_SECONDS,
     INCONCLUSIVE_RETRY_SECONDS,
     PROBE_LOCK_KEY,
@@ -22,6 +23,7 @@ class _FakeRedis:
 
     def __init__(self):
         self.data: dict[str, str] = {}
+        self.ttls: dict[str, int] = {}
         self.broken = False
 
     def _guard(self):
@@ -37,7 +39,15 @@ class _FakeRedis:
         if nx and key in self.data:
             return None
         self.data[key] = value
+        if ex is not None:
+            self.ttls[key] = ex
         return True
+
+    async def ttl(self, key):
+        self._guard()
+        if key not in self.data:
+            return -2
+        return self.ttls.get(key, -1)
 
     async def delete(self, *keys):
         self._guard()
@@ -204,3 +214,25 @@ class TestProbeOutcomes:
         assert block.probes_refused == 0
         assert block.next_probe_at == clock["t"] + INCONCLUSIVE_RETRY_SECONDS
         assert PROBE_LOCK_KEY not in gate._redis.data
+
+
+class TestCooldown:
+    async def test_none_running_reads_as_zero(self, gate):
+        assert await gate.cooldown_remaining() == 0.0
+
+    async def test_a_429_starts_one_for_the_given_seconds(self, gate):
+        await gate.start_cooldown(300)
+
+        assert COOLDOWN_KEY in gate._redis.data
+        assert await gate.cooldown_remaining() == 300.0
+
+    async def test_it_is_independent_of_the_block(self, gate):
+        await gate.start_cooldown(300)
+
+        await gate.check()  # a cooldown is not a block
+
+    async def test_an_unreachable_redis_is_swallowed_both_ways(self, gate):
+        gate._redis.broken = True
+
+        await gate.start_cooldown(300)
+        assert await gate.cooldown_remaining() == 0.0

@@ -6,6 +6,7 @@ from email.utils import format_datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import arxiv
+import httpx
 import pytest
 import requests
 
@@ -15,9 +16,10 @@ from src.clients.arxiv_client import (
     _TRANSIENT_RETRY_BASE_SECONDS,
     ArxivClient,
     ArxivCrawlInterruptedError,
+    ArxivPaper,
     parse_retry_after,
 )
-from src.exceptions import ArxivAPIError, ArxivBlockedError
+from src.exceptions import ArxivAPIError, ArxivBlockedError, ArxivRateLimitedError
 
 
 def _make_result(
@@ -831,11 +833,13 @@ class TestResumeFromOffset:
         assert search.max_results == 500
 
 
-def _gate(blocked: bool = False) -> MagicMock:
-    """ArxivBlockGate stand-in: `check` raises when `blocked`."""
+def _gate(blocked: bool = False, cooldown: float = 0.0) -> MagicMock:
+    """ArxivBlockGate stand-in: `check` raises when `blocked`; `cooldown` seconds remain."""
     gate = MagicMock()
     gate.check = AsyncMock(side_effect=ArxivBlockedError("blocked") if blocked else None)
     gate.record_403 = AsyncMock()
+    gate.cooldown_remaining = AsyncMock(return_value=cooldown)
+    gate.start_cooldown = AsyncMock()
     return gate
 
 
@@ -1065,3 +1069,129 @@ class TestCrawlOverrides:
         assert feed.offsets == [0]
         assert excinfo.value.reason == "rate_limit_retries_spent"
         assert excinfo.value.next_offset == 2
+
+
+def _pdf_response(status: int) -> MagicMock:
+    """An httpx.AsyncClient stand-in whose GET answers `status`."""
+    request = httpx.Request("GET", "https://arxiv.org/pdf/2602.99001")
+    response = httpx.Response(status, request=request, content=b"%PDF-1.4")
+    http = MagicMock()
+    http.return_value.__aenter__ = AsyncMock(return_value=http.return_value)
+    http.return_value.__aexit__ = AsyncMock(return_value=False)
+    http.return_value.get = AsyncMock(return_value=response)
+    return http
+
+
+class TestRateLimitCooldown:
+    """A 429 outside the crawl is sent once, starts the shared cooldown, and nothing goes
+    to the search API or the PDF host until it ends.
+
+    Before this a refused id lookup was retried twice within seconds by every Stage 2
+    task: 3573 requests in 2.5 hours, 3478 of them refused (2026-12-14).
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [429, 503])
+    async def test_a_lookup_sends_once_and_starts_the_cooldown(self, status):
+        gate = _gate()
+        client = ArxivClient(block_gate=gate, cooldown_seconds=300)
+        calls = MagicMock(side_effect=_http_error(status))
+
+        with (
+            patch.object(client.client, "results", calls),
+            patch("tenacity.nap.time.sleep") as nap,
+            pytest.raises(ArxivRateLimitedError) as excinfo,
+        ):
+            await client.get_papers_by_ids(["2602.99001"])
+
+        assert calls.call_count == 1
+        nap.assert_not_called()
+        gate.start_cooldown.assert_awaited_once_with(300)
+        assert excinfo.value.retry_after == 300
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda c: c.get_paper_by_id("2602.99001"),
+            lambda c: c.get_papers_by_ids(["2602.99001"]),
+            lambda c: c.download_pdf("https://arxiv.org/pdf/2602.99001", "/nonexistent/x.pdf"),
+        ],
+    )
+    async def test_nothing_is_sent_while_the_cooldown_runs(self, call):
+        client = ArxivClient(block_gate=_gate(cooldown=120))
+        results = MagicMock()
+
+        with (
+            patch.object(client.client, "results", results),
+            patch("src.clients.arxiv_client.httpx.AsyncClient") as http,
+            pytest.raises(ArxivRateLimitedError) as excinfo,
+        ):
+            await call(client)
+
+        results.assert_not_called()
+        http.assert_not_called()
+        assert excinfo.value.retry_after == 120
+
+    @pytest.mark.asyncio
+    async def test_a_pdf_429_is_one_request_and_starts_the_cooldown(self, tmp_path):
+        gate = _gate()
+        client = ArxivClient(block_gate=gate, cooldown_seconds=300)
+        http = _pdf_response(429)
+
+        with (
+            patch("src.clients.arxiv_client.httpx.AsyncClient", http),
+            patch("asyncio.sleep", AsyncMock()) as nap,
+            pytest.raises(ArxivRateLimitedError),
+        ):
+            await client.download_pdf("https://arxiv.org/pdf/2602.99001", str(tmp_path / "x.pdf"))
+
+        assert http.return_value.get.await_count == 1
+        nap.assert_not_awaited()
+        gate.start_cooldown.assert_awaited_once_with(300)
+
+    @pytest.mark.asyncio
+    async def test_a_crawl_429_starts_the_cooldown_and_still_backs_off(self):
+        gate = _gate()
+        client = ArxivClient(block_gate=gate)
+        feed = _FlakyFeed(_window_results(3), [_http_error(429)], fail_at=0)
+
+        results, _ = await _crawl(client, feed)
+
+        assert len(results) == 3
+        gate.start_cooldown.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_other_lookup_errors_are_retried_10_then_20_seconds_apart(self):
+        client = ArxivClient(block_gate=_gate())
+        calls = MagicMock(side_effect=_http_error(500))
+
+        with (
+            patch.object(client.client, "results", calls),
+            patch("tenacity.nap.time.sleep") as nap,
+            pytest.raises(ArxivAPIError),
+        ):
+            await client.get_papers_by_ids(["2602.99001"])
+
+        assert calls.call_count == 3
+        assert [c.args[0] for c in nap.call_args_list] == [10, 20]
+        client.block_gate.start_cooldown.assert_not_awaited()
+
+
+class TestFromFields:
+    def test_builds_a_paper_from_stored_metadata(self):
+        published = datetime(2026, 11, 17, tzinfo=UTC)
+        paper = ArxivPaper.from_fields(
+            arxiv_id="2611.20537",
+            title="T",
+            authors=["A"],
+            abstract="B",
+            categories=["cs.LG"],
+            published_date=published,
+            pdf_url="https://arxiv.org/pdf/2611.20537",
+        )
+
+        assert paper.arxiv_id == "2611.20537"
+        assert paper.pdf_url == "https://arxiv.org/pdf/2611.20537"
+        assert paper.published_date == published
+        assert paper.updated_date == published

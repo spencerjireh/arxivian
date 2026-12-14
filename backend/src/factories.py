@@ -62,6 +62,7 @@ def get_arxiv_client() -> ArxivClient:
         page_size=settings.arxiv_crawl_page_size,
         user_agent=settings.arxiv_user_agent,
         block_gate=get_arxiv_block_gate(),
+        cooldown_seconds=float(settings.arxiv_cooldown_seconds),
     )
 
 

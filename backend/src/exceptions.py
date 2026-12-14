@@ -218,6 +218,19 @@ class ArxivBlockedError(ArxivAPIError):
     """
 
 
+class ArxivRateLimitedError(ArxivAPIError):
+    """arXiv answered 429/503 outside the crawl, or a cooldown from one is still running.
+
+    Not retried in place: the 429 starts a shared cooldown (`arxiv_block.COOLDOWN_KEY`) and
+    every worker sends nothing to the search API or the PDF host until it ends.
+    `retry_after` is the seconds left, so a caller can come back once it is over.
+    """
+
+    def __init__(self, message: str, retry_after: float, details: dict[str, Any] | None = None):
+        super().__init__(message, details={**(details or {}), "retry_after": retry_after})
+        self.retry_after = retry_after
+
+
 class PaperMetadataUnavailableError(ExternalServiceError):
     """arXiv could not supply a paper's metadata in time for a read (503, retryable)."""
 
