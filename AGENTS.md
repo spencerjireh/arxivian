@@ -441,6 +441,12 @@ generated release notes (`release.yml`). Moving the stack between servers:
   batched caller there must size it explicitly. LiteLLM sent no cap, which is why this never
   appeared before. The symptom is quiet: triage reports `status=completed` and a plausible
   survivor count, so watch `no_verdict` on `triage_completed`, which should be ~0.
+- **PDF text can carry UTF-16 surrogates.** pypdf sometimes returns a math symbol such as
+  U+1D461 as its two surrogate halves, or one half alone. A lone half cannot be encoded as
+  UTF-8, so the embeddings request failed before it was sent and the paper could not be
+  scored (8 of 277 on 2026-12-14, logged only as `Failed to generate embeddings`).
+  `utils/pdf_parser.py::clean_page_text` joins pairs, turns a lone half into U+FFFD and
+  drops NUL bytes, which PostgreSQL text rejects.
 - `POST /stream` rejects unknown fields; the chat store allows one mounted panel at a time.
 - Scoring needs `TYPESAFE_API_KEY`, but the client is built only inside the task, so the API
   starts without it. An on-demand score joins the feed only at the next digest build, and
