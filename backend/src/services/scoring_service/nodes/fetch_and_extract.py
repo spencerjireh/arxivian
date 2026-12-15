@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 from langchain_core.runnables import RunnableConfig
 
-from src.exceptions import ScoringError
+from src.exceptions import PaperUnscorableError, ScoringError
 from src.services.scoring_service.state import PaperScoreState
 from src.utils.logger import get_logger
 from src.utils.section_splitter import code_mentions, extract_sections
@@ -53,11 +53,18 @@ async def fetch_and_extract_node(state: PaperScoreState, config: RunnableConfig)
     arxiv_id = state["arxiv_id"]
 
     # Idempotent: ingests full text + chunks if absent, no-ops if already present.
-    await context.ingest_service.ingest_by_ids([arxiv_id])
+    response = await context.ingest_service.ingest_by_ids([arxiv_id])
 
     paper = await context.paper_repository.get_by_arxiv_id(arxiv_id)
     if paper is None or not paper.pdf_processed:
-        raise ScoringError(f"No usable full text for {arxiv_id} (paper missing or not processed)")
+        # Say why ingest failed. This used to read "paper missing or not processed" for
+        # every cause, and a failure no retry could fix was retried three times.
+        errors = list(getattr(response, "errors", None) or [])
+        failure = next((e for e in errors if e.arxiv_id == arxiv_id), errors[0] if errors else None)
+        reason = failure.error if failure else "paper missing or not processed"
+        if failure is not None and failure.permanent:
+            raise PaperUnscorableError(arxiv_id, reason)
+        raise ScoringError(f"No usable full text for {arxiv_id}: {reason}")
 
     paper_id = str(paper.id)
 

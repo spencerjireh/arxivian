@@ -161,6 +161,26 @@ class TestIngestByIds:
             await ingest_service.ingest_by_ids(["2611.20537"])
 
     @pytest.mark.asyncio
+    async def test_a_failure_reports_its_root_cause_and_whether_it_is_permanent(
+        self, ingest_service, mock_embeddings_client, mock_paper_repository, mock_chunking_service
+    ):
+        """`Failed to generate embeddings` alone hid two bugs on 2026-12-14."""
+        mock_paper_repository.get_by_arxiv_id.return_value = self._row("2611.29156")
+        mock_chunking_service.chunk_document.return_value = [Mock(text="x = y")]
+        mock_embeddings_client.embed_documents.side_effect = UnicodeEncodeError(
+            "utf-8", "\ud835", 0, 1, "surrogates not allowed"
+        )
+
+        response = await ingest_service.ingest_by_ids(["2611.29156"])
+
+        (error,) = response.errors
+        assert error.arxiv_id == "2611.29156"
+        assert "Failed to generate embeddings for 2611.29156" in error.error
+        assert "surrogates not allowed" in error.error
+        assert error.error_type == "UnicodeEncodeError"
+        assert error.permanent is True
+
+    @pytest.mark.asyncio
     async def test_a_pdf_rate_limit_is_raised_not_reported(
         self, ingest_service, mock_arxiv_client, mock_paper_repository
     ):

@@ -19,6 +19,7 @@ from src.exceptions import (
 from src.repositories.chunk_repository import ChunkRepository
 from src.repositories.paper_repository import PaperRepository
 from src.services.chunking_service import ChunkingService
+from src.utils.failures import describe_failure, is_permanent_failure, root_cause_type
 from src.utils.logger import get_logger
 from src.utils.pdf_parser import PDFParser
 
@@ -46,6 +47,10 @@ class PaperError(BaseModel):
 
     arxiv_id: str
     error: str
+    # Class of the innermost error, and whether a retry could change the outcome
+    # (`utils/failures.py`). Stage 2 reads both to decide between retrying and giving up.
+    error_type: str | None = None
+    permanent: bool = False
 
 
 class PaperResult(BaseModel):
@@ -135,12 +140,7 @@ class IngestService:
                         chunks_created += result.chunks_created
                         paper_results.append(result)
                 except Exception as e:
-                    log.warning(
-                        "paper processing failed",
-                        arxiv_id=paper_meta.arxiv_id,
-                        error=str(e),
-                    )
-                    errors.append(PaperError(arxiv_id=paper_meta.arxiv_id, error=str(e)))
+                    errors.append(self._paper_error(paper_meta.arxiv_id, e))
 
         except Exception as e:
             log.error("ingest failed", error=str(e))
@@ -237,7 +237,7 @@ class IngestService:
             log.debug("embeddings generated", arxiv_id=arxiv_id, count=len(embeddings))
         except Exception as e:
             raise EmbeddingServiceError(
-                message=f"Failed to generate embeddings for {arxiv_id}",
+                message=f"Failed to generate embeddings for {arxiv_id}: {e}",
                 details={"arxiv_id": arxiv_id, "error": str(e)},
             ) from e
 
@@ -367,12 +367,7 @@ class IngestService:
                 except ArxivRateLimitedError:
                     raise
                 except Exception as e:
-                    log.warning(
-                        "paper processing failed",
-                        arxiv_id=paper_meta.arxiv_id,
-                        error=str(e),
-                    )
-                    errors.append(PaperError(arxiv_id=paper_meta.arxiv_id, error=str(e)))
+                    errors.append(self._paper_error(paper_meta.arxiv_id, e))
 
         except ArxivRateLimitedError:
             raise
@@ -405,6 +400,23 @@ class IngestService:
             duration_seconds=duration,
             errors=errors,
             papers=paper_results,
+        )
+
+    @staticmethod
+    def _paper_error(arxiv_id: str, exc: Exception) -> PaperError:
+        """Log one paper's failure with its root cause and return it for the response."""
+        error = describe_failure(exc)
+        error_type = root_cause_type(exc)
+        permanent = is_permanent_failure(exc)
+        log.warning(
+            "paper processing failed",
+            arxiv_id=arxiv_id,
+            error=error,
+            error_type=error_type,
+            permanent=permanent,
+        )
+        return PaperError(
+            arxiv_id=arxiv_id, error=error, error_type=error_type, permanent=permanent
         )
 
     async def _metadata_for(self, arxiv_ids: list[str]) -> list[ArxivPaper]:
