@@ -214,3 +214,47 @@ class TestHelpers:
         assert compute_composite(80, 60, weights=weights) == 75.0
         assert compute_composite(80, None, weights=weights) == 80.0
         assert compute_composite(None, None, weights=weights) == 0.0
+
+
+class TestDigestScoringGaps:
+    """A digest that is missing survivors of its week's triage says so."""
+
+    async def test_counts_the_triage_weeks_unscored_papers(self):
+        from src.tasks import digest_tasks
+
+        repo = Mock()
+        repo.counts_for_week = AsyncMock(return_value={"scored": 268, "failed": 9, "pending": 0})
+        with patch.object(digest_tasks, "ScoringStatusRepository", return_value=repo):
+            gaps = await digest_tasks.scoring_gaps_for_week(Mock(), date(2026, 11, 23))
+
+        # The digest for 11-23 shows the papers of the triage week 11-16.
+        repo.counts_for_week.assert_awaited_once_with(date(2026, 11, 16))
+        assert gaps == {"failed": 9}
+
+    async def test_no_gaps_when_everything_is_scored_or_the_read_fails(self):
+        from src.tasks import digest_tasks
+
+        repo = Mock()
+        repo.counts_for_week = AsyncMock(return_value={"scored": 422})
+        with patch.object(digest_tasks, "ScoringStatusRepository", return_value=repo):
+            assert await digest_tasks.scoring_gaps_for_week(Mock(), date(2026, 11, 23)) == {}
+
+        repo.counts_for_week = AsyncMock(side_effect=OSError("db down"))
+        with patch.object(digest_tasks, "ScoringStatusRepository", return_value=repo):
+            assert await digest_tasks.scoring_gaps_for_week(Mock(), date(2026, 11, 23)) == {}
+
+    def test_the_task_warns_about_gaps_and_returns_them(self):
+        from src.tasks import digest_tasks
+
+        with (
+            patch.object(
+                digest_tasks, "scoring_gaps_for_week", AsyncMock(return_value={"failed": 9})
+            ),
+            patch.object(digest_tasks, "log") as log,
+        ):
+            result, _, _ = TestBuildDigestTask._call("2026-08-03")
+
+        assert result["scoring_gaps"] == {"failed": 9}
+        log.warning.assert_called_once()
+        assert log.warning.call_args.args == ("digest_scoring_gaps",)
+        assert log.warning.call_args.kwargs["failed"] == 9

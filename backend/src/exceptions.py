@@ -365,6 +365,19 @@ class LLMTimeoutError(ExternalServiceError):
         )
 
 
+class PaperUnscorableError(Exception):
+    """A paper cannot be scored and a retry would not change that.
+
+    For example its PDF link answers 404, or its text cannot be embedded. Deliberately not
+    a `ScoringError`: the scoring task retries those, and this one must fail at once.
+    """
+
+    def __init__(self, arxiv_id: str, reason: str):
+        super().__init__(f"Cannot score {arxiv_id}: {reason}")
+        self.arxiv_id = arxiv_id
+        self.reason = reason
+
+
 class ScoringError(Exception):
     """The Stage 2 scoring graph cannot score a paper.
 

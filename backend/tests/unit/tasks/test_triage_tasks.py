@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -99,6 +100,7 @@ def _run_triage(crawl, batch_results, triage_settings, task_kwargs=None, probe_b
 
     mock_apply_async = Mock(return_value=Mock(id="stage2-id"))
     store = AsyncMock(side_effect=lambda papers: len(papers))
+    mark_pending = AsyncMock(side_effect=lambda week_start, ids: len(ids))
     gate = probe_block if isinstance(probe_block, Mock) else _mock_gate(probe_block)
 
     with (
@@ -108,6 +110,7 @@ def _run_triage(crawl, batch_results, triage_settings, task_kwargs=None, probe_b
         patch("src.tasks.triage_tasks.get_settings", return_value=triage_settings),
         patch("src.tasks.triage_tasks.score_paper_task") as mock_score_task,
         patch("src.tasks.triage_tasks._store_survivor_metadata", store),
+        patch("src.tasks.triage_tasks._mark_survivors_pending", mark_pending),
         patch.object(triage_new_papers_task, "apply_async") as rerun_apply_async,
     ):
         mock_score_task.apply_async = mock_apply_async
@@ -122,6 +125,7 @@ def _run_triage(crawl, batch_results, triage_settings, task_kwargs=None, probe_b
     _run_triage.gate = gate
     _run_triage.rerun = rerun_apply_async
     _run_triage.store = store
+    _run_triage.mark_pending = mark_pending
     return result, mock_apply_async, mock_generate
 
 
@@ -895,7 +899,111 @@ class TestTriageSurvivorCap:
         assert result["timed_out"] is False
 
 
+class TestScoringStatusBookkeeping:
+    """Triage records its survivors as pending; a week's failures can be re-enqueued."""
+
+    def test_triage_marks_its_survivors_pending_for_the_week(self, triage_settings):
+        papers = [_paper("2611.00001"), _paper("2611.00002"), _paper("2611.00003")]
+        batch = TriageBatchResult(
+            results=[
+                _verdict("2611.00001", True),
+                _verdict("2611.00002", False),
+                _verdict("2611.00003", True),
+            ]
+        )
+
+        _, mock_apply_async, _ = _run_triage(
+            {"cs.LG": papers}, [batch], triage_settings, task_kwargs={"week": "2026-11-16"}
+        )
+
+        _run_triage.mark_pending.assert_awaited_once()
+        week_start, ids = _run_triage.mark_pending.await_args.args
+        assert week_start == date(2026, 11, 16)
+        assert sorted(ids) == ["2611.00001", "2611.00003"]
+        assert mock_apply_async.call_count == 2
+
+    async def test_a_failed_write_is_logged_not_raised(self):
+        from src.tasks import triage_tasks
+
+        with patch.object(triage_tasks, "AsyncSessionLocal", side_effect=OSError("db down")):
+            marked = await triage_tasks._mark_survivors_pending(date(2026, 11, 16), ["2611.1"])
+
+        assert marked == 0
+
+    @staticmethod
+    def _rescore(failed, **kwargs):
+        from src.tasks import triage_tasks
+
+        repo = Mock()
+        repo.list_failed = AsyncMock(return_value=failed)
+        repo.mark_pending = AsyncMock(return_value=len(failed))
+        session = Mock()
+        session.commit = AsyncMock()
+        session_cm = Mock()
+        session_cm.__aenter__ = AsyncMock(return_value=session)
+        session_cm.__aexit__ = AsyncMock(return_value=False)
+        with (
+            patch.object(triage_tasks, "AsyncSessionLocal", return_value=session_cm),
+            patch.object(triage_tasks, "ScoringStatusRepository", return_value=repo),
+            patch.object(triage_tasks, "score_paper_task") as score_task,
+        ):
+            result = triage_tasks.rescore_failed_task(**kwargs)
+        return result, repo, score_task, session
+
+    def test_rescore_enqueues_the_weeks_failures_spaced_out(self):
+        from src.tasks import triage_tasks
+
+        result, repo, score_task, session = self._rescore(
+            ["2611.00001", "2611.00002"], week="2026-11-16"
+        )
+
+        repo.list_failed.assert_awaited_once_with(date(2026, 11, 16), include_permanent=False)
+        # Back to pending and committed before anything is enqueued.
+        repo.mark_pending.assert_awaited_once_with(["2611.00001", "2611.00002"], date(2026, 11, 16))
+        session.commit.assert_awaited_once()
+        calls = score_task.apply_async.call_args_list
+        assert [c.kwargs["kwargs"] for c in calls] == [
+            {"arxiv_id": "2611.00001"},
+            {"arxiv_id": "2611.00002"},
+        ]
+        assert [c.kwargs["countdown"] for c in calls] == [0, triage_tasks.STAGGER_SECONDS]
+        assert calls[0].kwargs["task_id"] == triage_tasks._triage_task_id(
+            "2026-11-16", "2611.00001"
+        )
+        assert result == {
+            "status": "enqueued",
+            "week": "2026-11-16",
+            "enqueued": 2,
+            "papers": ["2611.00001", "2611.00002"],
+        }
+
+    def test_rescore_can_include_permanent_failures(self):
+        _, repo, _, _ = self._rescore([], week="2026-11-16", include_permanent=True)
+
+        repo.list_failed.assert_awaited_once_with(date(2026, 11, 16), include_permanent=True)
+
+    def test_rescore_with_nothing_failed_enqueues_nothing(self):
+        result, _, score_task, _ = self._rescore([], week="2026-11-16")
+
+        score_task.apply_async.assert_not_called()
+        assert result["enqueued"] == 0
+
+    def test_rescore_week_must_be_a_monday(self):
+        from src.tasks import triage_tasks
+
+        with pytest.raises(ValueError, match="Monday"):
+            triage_tasks.rescore_failed_task(week="2026-11-17")
+
+
 class TestScorePaperTask:
+    @pytest.fixture(autouse=True)
+    def record_status(self):
+        """Stub the `scoring_status` write; the tests below read what it was asked to write."""
+        from src.tasks import score_tasks
+
+        with patch.object(score_tasks, "_record_status") as record:
+            yield record
+
     def test_delegates_to_scoring_run(self):
         from src.tasks import score_tasks
 
@@ -1030,9 +1138,136 @@ class TestScorePaperTask:
         retry.assert_not_called()
         release.assert_called_once_with("2401.001")
 
+    def test_a_scored_paper_is_recorded(self, record_status):
+        from src.tasks import score_tasks
+
+        score_tasks.score_paper_task.push_request(id="test-task-id", retries=2)
+        try:
+            with (
+                patch.object(score_tasks, "_run", AsyncMock(return_value={"status": "scored"})),
+                patch.object(score_tasks, "release_ondemand_lock"),
+            ):
+                score_tasks.score_paper_task._orig_run(arxiv_id="2401.001")
+        finally:
+            score_tasks.score_paper_task.pop_request()
+
+        record_status.assert_called_once_with("2401.001", "scored", attempts=3)
+
+    def test_a_permanent_failure_fails_at_once_and_is_recorded(self, record_status):
+        """A PDF 404 or rejected embedding input used to be retried three times."""
+        from src.exceptions import PaperUnscorableError
+        from src.tasks import score_tasks
+
+        error = PaperUnscorableError("2401.001", "HTTPStatusError: 404")
+        score_tasks.score_paper_task.push_request(id="test-task-id", retries=0)
+        try:
+            with (
+                patch.object(score_tasks, "_run", AsyncMock(side_effect=error)),
+                patch.object(score_tasks, "release_ondemand_lock") as release,
+                patch.object(score_tasks.score_paper_task, "retry") as retry,
+            ):
+                with pytest.raises(PaperUnscorableError):
+                    score_tasks.score_paper_task.run(arxiv_id="2401.001")
+        finally:
+            score_tasks.score_paper_task.pop_request()
+
+        retry.assert_not_called()
+        release.assert_called_once_with("2401.001")
+        record_status.assert_called_once_with(
+            "2401.001", "failed", attempts=1, exc=error, permanent=True
+        )
+
+    @pytest.mark.parametrize(("retries", "status"), [(0, "retrying"), (3, "failed")])
+    def test_a_transient_failure_is_retrying_until_its_last_attempt(
+        self, record_status, retries, status
+    ):
+        from src.exceptions import ScoringError
+        from src.tasks import score_tasks
+
+        error = ScoringError("No usable full text for 2401.001: ReadTimeout: slow")
+        score_tasks.score_paper_task.push_request(id="test-task-id", retries=retries)
+        try:
+            with (
+                patch.object(score_tasks, "_run", AsyncMock(side_effect=error)),
+                patch.object(score_tasks, "release_ondemand_lock"),
+            ):
+                with pytest.raises(ScoringError):
+                    score_tasks.score_paper_task._orig_run(arxiv_id="2401.001")
+        finally:
+            score_tasks.score_paper_task.pop_request()
+
+        record_status.assert_called_once_with(
+            "2401.001", status, attempts=retries + 1, exc=error, permanent=False
+        )
+
+    def test_a_rate_limit_is_recorded_as_retrying(self, record_status):
+        from celery.exceptions import Retry
+
+        from src.exceptions import ArxivRateLimitedError
+        from src.tasks import score_tasks
+
+        error = ArxivRateLimitedError("429", retry_after=300)
+        score_tasks.score_paper_task.push_request(id="test-task-id", retries=0)
+        try:
+            with (
+                patch.object(score_tasks, "_run", AsyncMock(side_effect=error)),
+                patch.object(score_tasks, "release_ondemand_lock"),
+                patch.object(score_tasks.score_paper_task, "retry", side_effect=Retry()),
+            ):
+                with pytest.raises(Retry):
+                    score_tasks.score_paper_task.run(arxiv_id="2401.001")
+        finally:
+            score_tasks.score_paper_task.pop_request()
+
+        record_status.assert_called_once_with("2401.001", "retrying", attempts=1, exc=error)
+
     def test_autoretry_only_for_transient_errors(self):
         from src.exceptions import ScoringError, TypeSafeConnectionError
         from src.tasks import score_tasks
 
         assert score_tasks.score_paper_task.autoretry_for == (ScoringError, TypeSafeConnectionError)
         assert score_tasks.score_paper_task.retry_backoff == 120
+
+
+class TestRecordStatus:
+    """The `scoring_status` write itself: what it stores, and that it never raises."""
+
+    def test_writes_the_root_cause_and_commits(self):
+        from src.tasks import score_tasks
+
+        repo = Mock()
+        repo.record = AsyncMock()
+        session = Mock()
+        session.commit = AsyncMock()
+        session_cm = Mock()
+        session_cm.__aenter__ = AsyncMock(return_value=session)
+        session_cm.__aexit__ = AsyncMock(return_value=False)
+        try:
+            try:
+                raise UnicodeEncodeError("utf-8", "\ud835", 0, 1, "surrogates not allowed")
+            except UnicodeEncodeError as cause:
+                raise RuntimeError("Failed to generate embeddings") from cause
+        except RuntimeError as e:
+            error = e
+
+        with (
+            patch.object(score_tasks, "AsyncSessionLocal", return_value=session_cm),
+            patch.object(score_tasks, "ScoringStatusRepository", return_value=repo),
+        ):
+            score_tasks._record_status("2401.001", "failed", attempts=2, exc=error, permanent=True)
+
+        repo.record.assert_awaited_once()
+        assert repo.record.await_args.args == ("2401.001", "failed")
+        written = repo.record.await_args.kwargs
+        assert written["attempts"] == 2
+        assert written["permanent"] is True
+        assert written["error_type"] == "UnicodeEncodeError"
+        assert "Failed to generate embeddings" in written["error"]
+        assert "surrogates not allowed" in written["error"]
+        session.commit.assert_awaited_once()
+
+    def test_a_failed_write_is_logged_not_raised(self):
+        from src.tasks import score_tasks
+
+        with patch.object(score_tasks, "AsyncSessionLocal", side_effect=OSError("db down")):
+            score_tasks._record_status("2401.001", "scored", attempts=1)  # no raise

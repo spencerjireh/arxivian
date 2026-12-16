@@ -40,6 +40,7 @@ from src.database import AsyncSessionLocal
 from src.exceptions import ArxivBlockedError
 from src.factories import get_arxiv_block_gate, get_arxiv_client, get_triage_llm_client
 from src.repositories.paper_repository import PaperRepository
+from src.repositories.scoring_status_repository import ScoringStatusRepository
 from src.services.scoring_service.triage import (
     TriageBatchResult,
     TriageResult,
@@ -166,6 +167,24 @@ async def _store_survivor_metadata(papers: Sequence[Any]) -> int:
         log.warning("triage_metadata_store_failed", count=len(papers), error=str(e))
         return 0
     return len(papers)
+
+
+async def _mark_survivors_pending(week_start: date, arxiv_ids: Sequence[str]) -> int:
+    """Record in `scoring_status` that this week's triage enqueued these papers.
+
+    The scoring task writes each paper's outcome there, so a week's failures can be listed
+    and re-scored (`rescore_failed_task`). Bookkeeping only: a failure is logged, not raised.
+    """
+    if not arxiv_ids:
+        return 0
+    try:
+        async with AsyncSessionLocal() as session:
+            marked = await ScoringStatusRepository(session).mark_pending(arxiv_ids, week_start)
+            await session.commit()
+    except Exception as e:
+        log.warning("triage_status_mark_failed", count=len(arxiv_ids), error=str(e))
+        return 0
+    return marked
 
 
 def _stopped(status: str, reason: str, week: str, categories: list[str]) -> dict[str, Any]:
@@ -458,6 +477,7 @@ async def _triage(
         [paper_by_id[c["arxiv_id"]] for _, c in keepers if c["arxiv_id"] in paper_by_id]
     )
     log.info("triage_metadata_stored", stored=stored, survivors=len(keepers))
+    await _mark_survivors_pending(week_start, [c["arxiv_id"] for _, c in keepers])
 
     enqueued: list[dict[str, str]] = []
     for _, candidate in keepers:
@@ -543,6 +563,54 @@ def triage_new_papers_task(
     result = run_async(_triage(week_start, start_offset, rerun), timeout=_TRIAGE_TIMEOUT + 30)
     _log_completed(result)
     return result
+
+
+@celery_app.task(name="src.tasks.triage_tasks.rescore_failed_task")
+def rescore_failed_task(week: str, include_permanent: bool = False) -> dict[str, Any]:
+    """Enqueue scoring again for the papers of one triage week whose scoring failed.
+
+    Reads the failures from `scoring_status`, so it works after Celery has forgotten the
+    task results. Run by hand:
+
+        celery -A src.celery_app call src.tasks.triage_tasks.rescore_failed_task \
+            --kwargs '{"week": "2026-12-07"}'
+
+    Args:
+        week: ISO date of the Monday of the triage week (the week the papers were
+            published in, one week before the digest that shows them).
+        include_permanent: Also retry failures marked permanent, after a fix that could
+            change their outcome.
+
+    Returns:
+        Summary dict with the papers enqueued.
+    """
+    week_start = date.fromisoformat(week)
+    if week_start.weekday() != 0:
+        raise ValueError(f"week must be a Monday, got {week}")
+
+    async def _claim() -> list[str]:
+        async with AsyncSessionLocal() as session:
+            repo = ScoringStatusRepository(session)
+            failed = await repo.list_failed(week_start, include_permanent=include_permanent)
+            # Back to pending before enqueueing, so a second call does not enqueue them twice.
+            await repo.mark_pending(failed, week_start)
+            await session.commit()
+        return failed
+
+    arxiv_ids = run_async(_claim())
+    for position, arxiv_id in enumerate(arxiv_ids):
+        score_paper_task.apply_async(
+            kwargs={"arxiv_id": arxiv_id},
+            countdown=position * STAGGER_SECONDS,
+            task_id=_triage_task_id(week, arxiv_id),
+        )
+    log.info(
+        "rescore_failed_enqueued",
+        week=week,
+        enqueued=len(arxiv_ids),
+        include_permanent=include_permanent,
+    )
+    return {"status": "enqueued", "week": week, "enqueued": len(arxiv_ids), "papers": arxiv_ids}
 
 
 @celery_app.task(
