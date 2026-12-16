@@ -245,7 +245,20 @@ process sends an id lookup or a PDF download (`ArxivRateLimitedError`, no reques
 read path answers 503). Those two paths never retry a 429 in place; other transient errors
 retry 10 then 20s apart. The crawl ignores the cooldown and keeps its own backoff. A
 scoring task that meets one retries after the cooldown plus up to 600s of spread, up to 8
-times, outside the ordinary `max_retries` of 3, since waiting sends nothing),
+times, outside the ordinary `max_retries` of 3, since waiting sends nothing.
+**Failures name their cause and are recorded.** `utils/failures.py` walks an error's
+`__cause__` chain: `describe_failure` puts every link in the `paper processing failed` and
+`score_paper_failed` lines (`error`, `error_type`, `permanent`), and `is_permanent_failure`
+marks the ones no retry can change -- a 4xx other than 408/425/429 on the PDF, a 400 from
+the embeddings API, an encoding error, an unparseable PDF, no chunks. Ingest reports that on
+`PaperError.permanent`, the fetch node raises `PaperUnscorableError` for it (not a
+`ScoringError`, so no autoretry) and the task fails on the first attempt. Before this both
+2026-12-14 embedding bugs read `Failed to generate embeddings` and were retried three
+times each. Each attempt's outcome goes to `scoring_status` (one row per paper: `pending`
+written by triage with the triage week, then `retrying`, `scored` or `failed` with the
+cause; `week` is null for an on-demand score). The write is bookkeeping and never fails
+the task. `triage_tasks.rescore_failed_task` re-enqueues one week's `failed` rows, without
+the permanent ones unless `include_permanent`),
 `digest_tasks` (**nightly**, because the feed reads nothing but
 `digest.ranking` and a weekly build hid everything Stage 2 finished after it -- ARX-67; the
 upsert makes re-running it safe. A digest keyed on a Monday holds the gate-passing papers **published in the
@@ -255,19 +268,24 @@ Monday-to-Sunday week before it**, the week triage crawls that Tuesday. Membersh
 2026-11-30 under one digest, 887 papers under 2026-12-07 with two empty weeks beside it. The
 nightly run builds the current digest week and the one before; `week` (a Monday) builds one
 older week by hand. A digest whose stored ranking predates this rule keeps it until that
-week is rebuilt),
+week is rebuilt. After each build it logs `digest_scoring_gaps` (warning) when
+`scoring_status` holds survivors of that digest's triage week that are not `scored`, with
+the count per status: the 2026-11-23 digest was first built with 248 papers while 277 had
+failed scoring, and nothing said so),
 `embedding_tasks` (`reembed_chunks_task`, run by hand after an embedding-model change;
 keyset cursor, re-enqueues itself under the task time limit).
 `runtime.py` owns the per-process event loop and `run_async`; `signals.py` starts it and
 configures tracing. It tracked `task_executions` status until ARX-74, when that table was
 dropped: the handlers only issued UPDATEs and no-op'd silently, and nothing ever inserted a
-row for a scheduled task, so the table was permanently empty. Task outcomes live in Loki.
+row for a scheduled task, so the table was permanently empty. Task outcomes live in Loki,
+except Stage 2's per-paper outcome, which the tasks themselves write to `scoring_status`
+because Celery forgets a result after 24 hours (`result_expires`).
 `tasks/__init__.py` imports every
 task module so `autodiscover_tasks` registers them; keep it that way.
 
 **Database**: PostgreSQL 16 + pgvector. Tables: papers, chunks, conversations,
 conversation_turns, users, usage_counters, paper_scores, score_evidence,
-user_paper_states, digests. Migrations in `backend/alembic/versions/`, files named by
+user_paper_states, digests, scoring_status. Migrations in `backend/alembic/versions/`, files named by
 revision id; add one with `uv run alembic revision --rev-id 023_slug -m "..."`. Hybrid
 search is pgvector HNSW + tsvector fused by RRF (`repositories/search_repository.py`).
 
@@ -340,6 +358,11 @@ generated release notes (`release.yml`). Moving the stack between servers:
   keyed one week later (`2026-11-30` for that crawl); once Stage 2 has finished, build it
   with `digest_tasks.build_digest_task --kwargs '{"week": "2026-11-30"}'`, since the nightly
   run only reaches back one week.
+- Papers that failed scoring: `select arxiv_id, attempts, permanent, error from
+  scoring_status where week = '2026-12-07' and status = 'failed'` (`just db-shell` locally).
+  Re-enqueue them with `src.tasks.triage_tasks.rescore_failed_task --kwargs '{"week":
+  "2026-12-07"}'`, where the week is the triage week (one before the digest's); add
+  `"include_permanent": true` after a fix that could change a permanent failure.
 - arXiv block: `docker exec <redis> redis-cli -a "$REDIS_PASSWORD" -n 2 get arxiv:block`
   shows the record and the next probe time (epoch seconds). Deleting `arxiv:block` lifts it
   by hand; do that only when arXiv has said the block is gone, because the next call is

@@ -19,8 +19,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.celery_app import celery_app
 from src.config import get_settings
 from src.database import AsyncSessionLocal
+from src.models.scoring_status import STATUS_SCORED
 from src.repositories.digest_repository import DigestRepository
 from src.repositories.scoring_repository import ScoringRepository
+from src.repositories.scoring_status_repository import ScoringStatusRepository
 from src.services.feed_service.digest import (
     DigestRankingEntry,
     category_key_for,
@@ -123,6 +125,26 @@ async def build_digest_for_week(
     }
 
 
+async def scoring_gaps_for_week(session: AsyncSession, week_start: date) -> dict[str, int]:
+    """Papers triage kept for digest week `week_start` that are not scored, by status.
+
+    Empty when every survivor is scored, or when the week predates `scoring_status`. The
+    digest for 2026-11-23 was first built with 248 papers while 277 more had failed
+    scoring, and nothing said so. Bookkeeping only: an error here is logged, and the digest
+    is built either way.
+    """
+    try:
+        counts = await ScoringStatusRepository(session).counts_for_week(
+            week_start - timedelta(days=7)
+        )
+    except Exception as e:
+        log.warning("digest_scoring_gaps_unavailable", week_start=str(week_start), error=str(e))
+        return {}
+    return {
+        status: count for status, count in counts.items() if status != STATUS_SCORED and count > 0
+    }
+
+
 @celery_app.task(name="src.tasks.digest_tasks.build_digest_task")
 def build_digest_task(week: str | None = None) -> dict[str, Any]:
     """Build (or refresh) digest snapshots for the configured categories.
@@ -152,6 +174,8 @@ def build_digest_task(week: str | None = None) -> dict[str, Any]:
                 for week_start in weeks
             ]
             await session.commit()
+            for result, week_start in zip(built, weeks, strict=True):
+                result["scoring_gaps"] = await scoring_gaps_for_week(session, week_start)
         return built
 
     built = run_async(_run())
@@ -162,6 +186,15 @@ def build_digest_task(week: str | None = None) -> dict[str, Any]:
             category_key=result["category_key"],
             paper_count=result["paper_count"],
         )
+        if result["scoring_gaps"]:
+            # Survivors of the week's triage that the digest is missing. `failed` ones stay
+            # missing until `rescore_failed_task` (or a fix) scores them.
+            log.warning(
+                "digest_scoring_gaps",
+                week_start=result["week_start"],
+                paper_count=result["paper_count"],
+                **result["scoring_gaps"],
+            )
     # The first entry is the week asked for, or the current one; its fields stay at the top
     # level so the result reads as it did when the task built a single week.
     return {"status": "completed", **built[0], "weeks": built}

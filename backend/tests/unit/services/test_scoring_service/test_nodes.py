@@ -1,11 +1,17 @@
 """Unit tests for the Stage 2 scoring-graph nodes (rubric v2, Jev-backed)."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from src.clients.typesafe_client import ChoiceResult, ScoreResult, SystemOneResult
-from src.exceptions import ScoringError, TypeSafeConnectionError, TypeSafeRateLimitError
+from src.exceptions import (
+    PaperUnscorableError,
+    ScoringError,
+    TypeSafeConnectionError,
+    TypeSafeRateLimitError,
+)
 from src.services.scoring_service import questions as q
 from src.services.scoring_service.nodes.compose import compose_and_persist_node
 from src.services.scoring_service.nodes.dimensions import (
@@ -314,6 +320,32 @@ class TestFetchAndExtractNode:
         context.paper_repository.get_by_arxiv_id.return_value = paper
         with pytest.raises(ScoringError):
             await fetch_and_extract_node({"arxiv_id": "2106.09685"}, make_config)
+
+    @pytest.mark.asyncio
+    async def test_a_transient_ingest_failure_is_named_and_retryable(self, context, make_config):
+        context.paper_repository.get_by_arxiv_id.return_value = None
+        context.ingest_service.ingest_by_ids.return_value = SimpleNamespace(
+            errors=[
+                SimpleNamespace(arxiv_id="2106.09685", error="ReadTimeout: slow", permanent=False)
+            ]
+        )
+
+        with pytest.raises(ScoringError, match="ReadTimeout: slow"):
+            await fetch_and_extract_node({"arxiv_id": "2106.09685"}, make_config)
+
+    @pytest.mark.asyncio
+    async def test_a_permanent_ingest_failure_is_not_retryable(self, context, make_config):
+        """A PDF 404 or rejected embedding input fails once instead of four times."""
+        context.paper_repository.get_by_arxiv_id.return_value = None
+        context.ingest_service.ingest_by_ids.return_value = SimpleNamespace(
+            errors=[
+                SimpleNamespace(arxiv_id="2106.09685", error="HTTPStatusError: 404", permanent=True)
+            ]
+        )
+
+        with pytest.raises(PaperUnscorableError, match="404") as raised:
+            await fetch_and_extract_node({"arxiv_id": "2106.09685"}, make_config)
+        assert not isinstance(raised.value, ScoringError)
 
 
 # --- compose_and_persist node -----------------------------------------------------------
